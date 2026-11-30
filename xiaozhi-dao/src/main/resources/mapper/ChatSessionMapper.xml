@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.xiaozhi.dao.mapper.ChatSessionMapper">
+
+    <sql id="BaseColumns">
+        id, session_key, device_id, agent_id, title, created_at, updated_at
+    </sql>
+
+    <insert id="insert" parameterType="com.xiaozhi.dao.entity.ChatSessionEntity"
+            useGeneratedKeys="true" keyProperty="id">
+        INSERT INTO xz_chat_session (
+            session_key, device_id, agent_id, title, created_at, updated_at
+        ) VALUES (
+            #{sessionKey}, #{deviceId}, #{agentId}, #{title}, #{createdAt}, #{updatedAt}
+        )
+    </insert>
+
+    <delete id="deleteById">
+        DELETE FROM xz_chat_session WHERE id = #{id}
+    </delete>
+
+    <select id="selectBySessionKey" resultType="com.xiaozhi.dao.entity.ChatSessionEntity">
+        SELECT <include refid="BaseColumns"/>
+        FROM xz_chat_session
+        WHERE session_key = #{sessionKey}
+    </select>
+
+    <select id="countByDeviceId" resultType="long">
+        SELECT COUNT(1) FROM xz_chat_session WHERE device_id = #{deviceId}
+    </select>
+
+    <select id="selectPageByDeviceId" resultType="com.xiaozhi.dao.entity.ChatSessionEntity">
+        SELECT <include refid="BaseColumns"/>
+        FROM xz_chat_session
+        WHERE device_id = #{deviceId}
+        ORDER BY updated_at DESC, id DESC
+        LIMIT #{limit} OFFSET #{offset}
+    </select>
+
+</mapper>

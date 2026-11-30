@@ -1,0 +1,518 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>小智 ESP32-S3 语音通话模拟器</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --border: #334155;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --primary: #38bdf8;
+      --success: #22c55e;
+      --danger: #ef4444;
+      --warn: #f59e0b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+    header {
+      padding: 14px 24px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      background: #0b1220;
+    }
+    header h1 { margin: 0; font-size: 18px; display: flex; align-items: center; gap: 10px; }
+    .badges { display: flex; gap: 8px; flex-wrap: wrap; }
+    .badge {
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      background: #1e293b;
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .badge.ok { border-color: var(--success); color: var(--success); }
+    .badge.warn { border-color: var(--warn); color: var(--warn); }
+    .badge.active { border-color: var(--primary); color: var(--primary); }
+    main {
+      flex: 1;
+      display: grid;
+      grid-template-columns: 340px 1fr;
+      gap: 16px;
+      padding: 16px 24px;
+      max-width: 1400px;
+      width: 100%;
+      margin: 0 auto;
+    }
+    @media (max-width: 900px) {
+      main { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .card h2 {
+      margin: 0;
+      font-size: 14px;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+    label { font-size: 12px; color: var(--muted); display: block; margin-bottom: 4px; }
+    input[type="text"] {
+      width: 100%;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #0f172a;
+      color: var(--text);
+      font-size: 13px;
+    }
+    .row { display: flex; gap: 8px; }
+    button {
+      padding: 10px 14px;
+      border-radius: 8px;
+      border: none;
+      font-weight: 600;
+      font-size: 13px;
+      cursor: pointer;
+      transition: opacity 0.15s, transform 0.05s;
+    }
+    button:active { transform: scale(0.98); }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-primary { background: var(--primary); color: #082f49; }
+    .btn-success { background: var(--success); color: #052e16; }
+    .btn-danger { background: var(--danger); color: #fff; }
+    .btn-ghost { background: #334155; color: var(--text); }
+    .device-screen {
+      background: #020617;
+      border: 2px solid #334155;
+      border-radius: 12px;
+      padding: 16px;
+      text-align: center;
+      min-height: 120px;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      gap: 6px;
+    }
+    .device-state { font-size: 20px; font-weight: 700; color: var(--primary); }
+    .device-sub { font-size: 12px; color: var(--muted); }
+    .right-col { display: flex; flex-direction: column; gap: 16px; min-height: 0; }
+    .chat-box {
+      flex: 1;
+      min-height: 300px;
+      max-height: 460px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding-right: 4px;
+    }
+    .msg {
+      max-width: 82%;
+      padding: 10px 14px;
+      border-radius: 12px;
+      font-size: 14px;
+      line-height: 1.5;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .msg.user { align-self: flex-end; background: #0284c7; color: #fff; border-bottom-right-radius: 4px; }
+    .msg.assistant { align-self: flex-start; background: #0f172a; border: 1px solid var(--border); border-bottom-left-radius: 4px; }
+    .msg .meta { font-size: 11px; opacity: 0.7; margin-bottom: 4px; }
+    .log-box {
+      height: 180px;
+      overflow-y: auto;
+      background: #020617;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      line-height: 1.45;
+      color: #93c5fd;
+    }
+    .log-line.err { color: #fca5a5; }
+    .log-line.tx { color: #86efac; }
+    .hint { font-size: 12px; color: var(--muted); line-height: 1.5; }
+  </style>
+</head>
+<body>
+<header>
+  <h1>🎙️ 小智 ESP32-S3 语音通话模拟器</h1>
+  <div class="badges">
+    <span id="connBadge" class="badge">未连接</span>
+    <span id="modeBadge" class="badge">AI 模式：未知</span>
+    <span id="audioBadge" class="badge">PCM 16kHz / Mono</span>
+  </div>
+</header>
+
+<main>
+  <!-- 左侧：模拟 ESP32 硬件面板 -->
+  <section class="card">
+    <h2>ESP32-S3 虚拟硬件</h2>
+
+    <div class="device-screen">
+      <div id="deviceState" class="device-state">OFFLINE</div>
+      <div id="deviceSub" class="device-sub">点击下方「连接设备」启动 WebSocket 握手</div>
+    </div>
+
+    <div>
+      <label for="wsUrl">WebSocket 接入地址</label>
+      <input id="wsUrl" type="text" />
+    </div>
+    <div class="row">
+      <div style="flex:1">
+        <label for="macInput">模拟 MAC 地址</label>
+        <input id="macInput" type="text" value="AA:BB:CC:11:22:33" />
+      </div>
+      <div style="width:100px">
+        <label for="fwInput">固件版本</label>
+        <input id="fwInput" type="text" value="1.0.0" />
+      </div>
+    </div>
+
+    <div class="row">
+      <button id="connectBtn" class="btn-primary" style="flex:1">连接设备</button>
+      <button id="otaBtn" class="btn-ghost">OTA 检查</button>
+    </div>
+
+    <hr style="border:none;border-top:1px solid var(--border);width:100%;margin:4px 0" />
+
+    <h2>实时语音通话控制</h2>
+    <button id="talkBtn" class="btn-success" disabled>🎤 开始说话（点击录音 / 再次点击结束）</button>
+    <button id="abortBtn" class="btn-danger" disabled>⏹ 打断播报（Abort）</button>
+
+    <div class="hint">
+      • 浏览器直接采集麦克风并重采样为 <b>16kHz 16-bit PCM</b>，按 ESP32 真实协议通过 WebSocket 二进制帧上行。<br />
+      • 配置环境变量 <code>DASHSCOPE_API_KEY</code> 启动后端后，将走真实 <b>百炼 Paraformer + 通义千问 SSE + CosyVoice</b> 并直接播放小智声音。
+    </div>
+  </section>
+
+  <!-- 右侧：实时对话与协议抓包 -->
+  <section class="right-col">
+    <div class="card" style="flex:1">
+      <h2>实时语音对话字幕</h2>
+      <div id="chatBox" class="chat-box"></div>
+      <div class="row">
+        <input id="textInput" type="text" placeholder="无麦克风调试：输入一句话直接触发大模型 SSE + CosyVoice 语音回复..." disabled />
+        <button id="sendTextBtn" class="btn-primary" disabled>发送文本</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center">
+        <h2>ESP32 WebSocket 协议日志</h2>
+        <button id="clearLogBtn" class="btn-ghost" style="padding:4px 10px;font-size:12px">清空</button>
+      </div>
+      <div id="logBox" class="log-box"></div>
+    </div>
+  </section>
+</main>
+
+<script>
+  const TARGET_SAMPLE_RATE = 16000;
+  let ws = null;
+  let aiMode = 'stub';
+  let isListening = false;
+
+  // 麦克风采集状态
+  let micStream = null;
+  let micCtx = null;
+  let micProcessor = null;
+  let sentAudioBytes = 0;
+
+  // 流式 PCM 播放状态
+  let playCtx = null;
+  let nextPlayTime = 0;
+  let activeSources = [];
+  let recvAudioBytes = 0;
+  let currentAssistantEl = null;
+
+  const $ = (id) => document.getElementById(id);
+  const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  $('wsUrl').value = `${wsProto}//${location.host}/ws/xiaozhi`;
+
+  function log(msg, cls = '') {
+    const line = document.createElement('div');
+    line.className = `log-line ${cls}`;
+    const ts = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+    line.textContent = `[${ts}] ${msg}`;
+    $('logBox').appendChild(line);
+    $('logBox').scrollTop = $('logBox').scrollHeight;
+  }
+
+  function setDeviceScreen(state, sub) {
+    $('deviceState').textContent = state;
+    $('deviceSub').textContent = sub;
+  }
+
+  function appendMessage(role, text) {
+    const div = document.createElement('div');
+    div.className = `msg ${role}`;
+    div.innerHTML = `<div class="meta">${role === 'user' ? '你（ESP32 麦克风）' : '小智'}</div><div class="body"></div>`;
+    div.querySelector('.body').textContent = text;
+    $('chatBox').appendChild(div);
+    $('chatBox').scrollTop = $('chatBox').scrollHeight;
+    return div.querySelector('.body');
+  }
+
+  function sendJson(obj) {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    const raw = JSON.stringify(obj);
+    ws.send(raw);
+    log(`TX >> ${raw}`, 'tx');
+  }
+
+  function stopPlayback() {
+    activeSources.forEach((src) => {
+      try { src.stop(); } catch (_) {}
+    });
+    activeSources = [];
+    if (playCtx) {
+      nextPlayTime = playCtx.currentTime;
+    }
+  }
+
+  function enqueuePcm16(arrayBuffer) {
+    if (aiMode !== 'dashscope') return; // 本地 stub 模式不下发真实 PCM，跳过播放避免噪音
+    if (!playCtx) {
+      playCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: TARGET_SAMPLE_RATE });
+      nextPlayTime = playCtx.currentTime;
+    }
+    if (playCtx.state === 'suspended') {
+      playCtx.resume();
+    }
+    const pcm16 = new Int16Array(arrayBuffer);
+    if (pcm16.length === 0) return;
+
+    const audioBuf = playCtx.createBuffer(1, pcm16.length, TARGET_SAMPLE_RATE);
+    const channel = audioBuf.getChannelData(0);
+    for (let i = 0; i < pcm16.length; i++) {
+      channel[i] = pcm16[i] / 32768.0;
+    }
+
+    const src = playCtx.createBufferSource();
+    src.buffer = audioBuf;
+    src.connect(playCtx.destination);
+    const startAt = Math.max(playCtx.currentTime + 0.02, nextPlayTime);
+    src.start(startAt);
+    nextPlayTime = startAt + audioBuf.duration;
+    activeSources.push(src);
+    src.onended = () => {
+      activeSources = activeSources.filter((s) => s !== src);
+    };
+  }
+
+  function downsampleToPcm16(float32Data, sourceRate) {
+    const ratio = sourceRate / TARGET_SAMPLE_RATE;
+    const outLen = Math.floor(float32Data.length / ratio);
+    const pcm = new Int16Array(outLen);
+    for (let i = 0; i < outLen; i++) {
+      const idx = Math.floor(i * ratio);
+      const sample = Math.max(-1, Math.min(1, float32Data[idx]));
+      pcm[i] = sample < 0 ? sample * 0x8000 : sample * 0x7fff;
+    }
+    return pcm.buffer;
+  }
+
+  async function startListening() {
+    stopPlayback();
+    sentAudioBytes = 0;
+    try {
+      micStream = await navigator.mediaDevices.getUserMedia({
+        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
+      });
+    } catch (err) {
+      log(`麦克风权限获取失败: ${err.message}`, 'err');
+      alert('无法访问麦克风，请检查浏览器权限，或使用右侧文本输入框调试。');
+      return;
+    }
+
+    micCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const source = micCtx.createMediaStreamSource(micStream);
+    micProcessor = micCtx.createScriptProcessor(4096, 1, 1);
+    micProcessor.onaudioprocess = (e) => {
+      if (!isListening || !ws || ws.readyState !== WebSocket.OPEN) return;
+      const pcmBuf = downsampleToPcm16(e.inputBuffer.getChannelData(0), micCtx.sampleRate);
+      ws.send(pcmBuf);
+      sentAudioBytes += pcmBuf.byteLength;
+      setDeviceScreen('LISTENING', `正在采集并上行 PCM 音频：${(sentAudioBytes / 1024).toFixed(1)} KB`);
+    };
+
+    source.connect(micProcessor);
+    micProcessor.connect(micCtx.destination);
+
+    isListening = true;
+    sendJson({ type: 'listen', state: 'start' });
+    $('talkBtn').textContent = '⏹ 结束说话并发送给小智';
+    $('talkBtn').className = 'btn-danger';
+  }
+
+  function stopListening() {
+    if (!isListening) return;
+    isListening = false;
+    if (micProcessor) { micProcessor.disconnect(); micProcessor = null; }
+    if (micCtx) { micCtx.close(); micCtx = null; }
+    if (micStream) { micStream.getTracks().forEach((t) => t.stop()); micStream = null; }
+
+    sendJson({ type: 'listen', state: 'stop' });
+    setDeviceScreen('THINKING', `已上行 ${(sentAudioBytes / 1024).toFixed(1)} KB 音频，等待 ASR & 大模型回复...`);
+    $('talkBtn').textContent = '🎤 开始说话（点击录音 / 再次点击结束）';
+    $('talkBtn').className = 'btn-success';
+  }
+
+  function connect() {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.close();
+      return;
+    }
+    const url = $('wsUrl').value.trim();
+    log(`正在连接 ${url} ...`);
+    ws = new WebSocket(url);
+    ws.binaryType = 'arraybuffer';
+
+    ws.onopen = () => {
+      $('connBadge').textContent = '已连接';
+      $('connBadge').className = 'badge ok';
+      $('connectBtn').textContent = '断开连接';
+      $('talkBtn').disabled = false;
+      $('abortBtn').disabled = false;
+      $('textInput').disabled = false;
+      $('sendTextBtn').disabled = false;
+      setDeviceScreen('HANDSHAKE', '正在执行 ESP32 hello 握手...');
+
+      sendJson({
+        type: 'hello',
+        mac_address: $('macInput').value.trim(),
+        audio_params: {
+          input_format: 'pcm',
+          output_format: 'pcm',
+          sample_rate: TARGET_SAMPLE_RATE,
+        },
+      });
+    };
+
+    ws.onmessage = (event) => {
+      if (event.data instanceof ArrayBuffer) {
+        recvAudioBytes += event.data.byteLength;
+        enqueuePcm16(event.data);
+        setDeviceScreen('SPEAKING', `正在流式播放语音：已接收 ${(recvAudioBytes / 1024).toFixed(1)} KB`);
+        return;
+      }
+
+      log(`RX << ${event.data}`);
+      const msg = JSON.parse(event.data);
+      switch (msg.type) {
+        case 'hello':
+          aiMode = msg.ai_mode || 'stub';
+          $('modeBadge').textContent = aiMode === 'dashscope' ? 'AI 模式：阿里云百炼实时语音' : 'AI 模式：本地 Stub 联调';
+          $('modeBadge').className = aiMode === 'dashscope' ? 'badge ok' : 'badge warn';
+          setDeviceScreen('IDLE', `握手成功（session: ${msg.session_id}）`);
+          break;
+        case 'stt':
+          appendMessage('user', msg.text);
+          break;
+        case 'tts':
+          if (msg.state === 'start') {
+            recvAudioBytes = 0;
+            currentAssistantEl = appendMessage('assistant', '');
+            setDeviceScreen('SPEAKING', `音色: ${msg.voice} (${msg.format}/${msg.sample_rate}Hz)`);
+          } else if (msg.state === 'stop') {
+            currentAssistantEl = null;
+            setDeviceScreen('IDLE', `本轮播报结束（共接收 ${(recvAudioBytes / 1024).toFixed(1)} KB 音频）`);
+          }
+          break;
+        case 'llm':
+          if (!currentAssistantEl) {
+            currentAssistantEl = appendMessage('assistant', '');
+          }
+          currentAssistantEl.textContent += msg.delta || '';
+          $('chatBox').scrollTop = $('chatBox').scrollHeight;
+          break;
+        case 'error':
+          log(`服务端错误: ${msg.message}`, 'err');
+          setDeviceScreen('ERROR', msg.message);
+          break;
+      }
+    };
+
+    ws.onclose = () => {
+      stopListening();
+      stopPlayback();
+      $('connBadge').textContent = '已断开';
+      $('connBadge').className = 'badge';
+      $('connectBtn').textContent = '连接设备';
+      $('talkBtn').disabled = true;
+      $('abortBtn').disabled = true;
+      $('textInput').disabled = true;
+      $('sendTextBtn').disabled = true;
+      setDeviceScreen('OFFLINE', 'WebSocket 已断开');
+      log('WebSocket 连接已关闭');
+    };
+
+    ws.onerror = () => {
+      log('WebSocket 发生连接错误', 'err');
+    };
+  }
+
+  $('connectBtn').onclick = connect;
+  $('talkBtn').onclick = () => (isListening ? stopListening() : startListening());
+  $('abortBtn').onclick = () => {
+    stopPlayback();
+    sendJson({ type: 'abort' });
+    setDeviceScreen('IDLE', '已手动打断当前语音播报');
+  };
+  $('sendTextBtn').onclick = () => {
+    const content = $('textInput').value.trim();
+    if (!content) return;
+    stopPlayback();
+    appendMessage('user', content);
+    sendJson({ type: 'text', content });
+    $('textInput').value = '';
+    setDeviceScreen('THINKING', '已发送文本，等待大模型 SSE + CosyVoice 回复...');
+  };
+  $('textInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') $('sendTextBtn').click();
+  });
+  $('clearLogBtn').onclick = () => { $('logBox').innerHTML = ''; };
+  $('otaBtn').onclick = async () => {
+    try {
+      const resp = await fetch('/api/v1/ota/check', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          macAddress: $('macInput').value.trim(),
+          boardType: 'esp32-s3',
+          currentVersion: $('fwInput').value.trim(),
+        }),
+      });
+      const json = await resp.json();
+      log(`OTA 响应: ${JSON.stringify(json)}`, resp.ok ? '' : 'err');
+    } catch (err) {
+      log(`OTA 请求失败: ${err.message}`, 'err');
+    }
+  };
+</script>
+</body>
+</html>

@@ -1,0 +1,79 @@
+server:
+  port: ${SERVER_PORT:8080}
+
+spring:
+  application:
+    name: xiaozhi-backend
+  main:
+    web-application-type: servlet
+  profiles:
+    active: ${SPRING_PROFILES_ACTIVE:dev}
+  datasource:
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    hikari:
+      minimum-idle: 2
+      maximum-pool-size: 20
+      idle-timeout: 300000
+      connection-timeout: 30000
+      max-lifetime: 1800000
+  jackson:
+    default-property-inclusion: non_null
+    serialization:
+      write-dates-as-timestamps: false
+
+mybatis:
+  mapper-locations: classpath*:mapper/*.xml
+  type-aliases-package: com.xiaozhi.dao.entity
+  configuration:
+    map-underscore-to-camel-case: true
+    default-fetch-size: 100
+    default-statement-timeout: 30
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+
+xiaozhi:
+  websocket:
+    path: /ws/xiaozhi
+    public-url: ${XIAOZHI_WS_PUBLIC_URL:ws://localhost:8080/ws/xiaozhi}
+    allowed-origins:
+      - "*"
+  ota:
+    latest-firmware-version: ${XIAOZHI_OTA_LATEST_VERSION:1.0.0}
+    firmware-download-url: ${XIAOZHI_OTA_DOWNLOAD_URL:}
+    force-update: false
+  ai:
+    max-context-messages: 20
+    # 阿里云百炼统一 Key（一次配置，同时驱动通义千问 SSE + Paraformer ASR + CosyVoice TTS）
+    dashscope:
+      api-key: ${DASHSCOPE_API_KEY:}
+      ws-inference-url: ${DASHSCOPE_WS_URL:wss://dashscope.aliyuncs.com/api-ws/v1/inference/}
+      timeout-seconds: 30
+    llm:
+      provider: dashscope
+      base-url: ${XIAOZHI_LLM_BASE_URL:https://dashscope.aliyuncs.com/compatible-mode/v1}
+      api-key: ${XIAOZHI_LLM_API_KEY:}
+      default-model: ${XIAOZHI_LLM_MODEL:qwen-turbo}
+      temperature: 0.7
+      timeout-seconds: 60
+    tts:
+      provider: dashscope
+      model: ${XIAOZHI_TTS_MODEL:cosyvoice-v2}
+      default-voice: ${XIAOZHI_TTS_VOICE:longxiaochun_v2}
+      # 默认对齐 xiaozhi-esp32 裸 Opus 60ms 帧；浏览器模拟器在 hello 中可按需协商 pcm
+      audio-format: opus
+      sample-rate: 16000
+      volume: 50
+      rate: 1.0
+      pitch: 1.0
+    asr:
+      provider: dashscope
+      default-model: ${XIAOZHI_ASR_MODEL:paraformer-realtime-v2}
+      sample-rate: 16000
+      language: zh
+  cors:
+    allowed-origin-patterns:
+      - "*"

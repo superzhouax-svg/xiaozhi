@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.xiaozhi.dao.mapper.AgentMapper">
+
+    <sql id="BaseColumns">
+        id, name, description, system_prompt, llm_model,
+        tts_voice, asr_model, enabled, created_at, updated_at
+    </sql>
+
+    <insert id="insert" parameterType="com.xiaozhi.dao.entity.AgentEntity"
+            useGeneratedKeys="true" keyProperty="id">
+        INSERT INTO xz_agent (
+            name, description, system_prompt, llm_model,
+            tts_voice, asr_model, enabled, created_at, updated_at
+        ) VALUES (
+            #{name}, #{description}, #{systemPrompt}, #{llmModel},
+            #{ttsVoice}, #{asrModel}, #{enabled}, #{createdAt}, #{updatedAt}
+        )
+    </insert>
+
+    <update id="update" parameterType="com.xiaozhi.dao.entity.AgentEntity">
+        UPDATE xz_agent
+        SET name          = #{name},
+            description   = #{description},
+            system_prompt = #{systemPrompt},
+            llm_model     = #{llmModel},
+            tts_voice     = #{ttsVoice},
+            asr_model     = #{asrModel},
+            enabled       = #{enabled},
+            updated_at    = #{updatedAt}
+        WHERE id = #{id}
+    </update>
+
+    <delete id="deleteById">
+        DELETE FROM xz_agent WHERE id = #{id}
+    </delete>
+
+    <select id="selectById" resultType="com.xiaozhi.dao.entity.AgentEntity">
+        SELECT <include refid="BaseColumns"/>
+        FROM xz_agent
+        WHERE id = #{id}
+    </select>
+
+    <select id="countById" resultType="long">
+        SELECT COUNT(1) FROM xz_agent WHERE id = #{id}
+    </select>
+
+    <select id="countByName" resultType="long">
+        SELECT COUNT(1) FROM xz_agent WHERE name = #{name}
+    </select>
+
+    <select id="countByEnabled" resultType="long">
+        SELECT COUNT(1) FROM xz_agent
+        <where>
+            <if test="enabled != null">
+                enabled = #{enabled}
+            </if>
+        </where>
+    </select>
+
+    <select id="selectPage" resultType="com.xiaozhi.dao.entity.AgentEntity">
+        SELECT <include refid="BaseColumns"/>
+        FROM xz_agent
+        <where>
+            <if test="enabled != null">
+                enabled = #{enabled}
+            </if>
+        </where>
+        ORDER BY id DESC
+        LIMIT #{limit} OFFSET #{offset}
+    </select>
+
+</mapper>
