@@ -10,6 +10,7 @@ import com.xiaozhi.service.protocol.OfficialOtaFirmware
 import com.xiaozhi.service.protocol.OfficialOtaResponse
 import com.xiaozhi.service.protocol.OfficialOtaServerTime
 import com.xiaozhi.service.protocol.OfficialOtaWebSocket
+import com.xiaozhi.web.security.DeviceTokenService
 import jakarta.validation.Valid
 import org.springframework.web.bind.annotation.PostMapping
 import org.springframework.web.bind.annotation.RequestBody
@@ -19,18 +20,15 @@ import org.springframework.web.bind.annotation.RestController
 @RestController
 class OtaController(
     private val otaService: OtaService,
+    private val deviceTokenService: DeviceTokenService,
 ) {
 
-    /**
-     * 管理端 / 标准 REST OTA 检查接口（统一 ApiResponse 封装）
-     */
     @PostMapping("/api/v1/ota/check")
     fun checkUpdate(@Valid @RequestBody request: OtaCheckRequest): ApiResponse<OtaCheckVO> =
         ApiResponse.ok(otaService.checkUpdate(request))
 
     /**
      * xiaozhi-esp32 官方固件与 py-xiaozhi / open-xiaozhi-client 标准 OTA 接入端点
-     * 读取请求头 Device-Id 并返回顶层 websocket / firmware / server_time / activation 报文
      */
     @PostMapping("/ota")
     fun officialOtaHandshake(
@@ -58,8 +56,10 @@ class OtaController(
             ),
         )
 
+        val wsToken = deviceTokenService.issueToken(macAddress)
+
         return OfficialOtaResponse(
-            websocket = OfficialOtaWebSocket(url = result.websocketUrl),
+            websocket = OfficialOtaWebSocket(url = result.websocketUrl, token = wsToken),
             firmware = OfficialOtaFirmware(
                 version = result.firmware.latestVersion,
                 url = result.firmware.downloadUrl,

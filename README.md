@@ -1,67 +1,59 @@
 # Xiaozhi Backend (小智后端)
 
-基于 **Kotlin + Gradle 多模块 (Kotlin DSL) + Spring Boot 3.4 + MyBatis 3 + MySQL 8** 构建的**物理隔离三层架构**后端框架，内置 **阿里云百炼（DashScope）全栈实时语音通话管线**（Paraformer ASR + 通义千问 SSE + CosyVoice TTS）以及 **ESP32-S3 浏览器语音通话模拟器**。
+基于 **Kotlin 2.1 + Coroutines + Gradle 多模块 (Kotlin DSL) + Spring Boot 3.4 + MyBatis 3 + MySQL 8** 构建的**物理隔离三层架构**后端服务，完整对齐 **`xiaozhi-esp32`** 端云协议，内置 **阿里云百炼（DashScope）全栈流式语音通话管线**、**Concentus 纯 JVM Opus 60ms 匀速发包**、**双向 MCP JSON-RPC 2.0 控硬件**以及 **浏览器模拟器与管理台**。
 
 ## 多模块三层架构（编译期强制单向依赖）
 
 ```text
-xiaozhi-web (表现层 + Spring Boot 启动器 + ESP32 Web 模拟器)
+xiaozhi-web     (表现层 + Spring Boot 启动器 + 鉴权/限流 + simulator.html / admin.html)
      │  implementation（编译期看不到 Entity / Mapper）
      ▼
-xiaozhi-service (业务逻辑层 + 阿里云百炼流式语音管线)
+xiaozhi-service (业务逻辑层 + 三协程有界 Channel 语音管线 + Concentus + 百炼全栈)
      │  implementation（封装持久化细节，不向上暴露 Entity）
      ▼
-xiaozhi-dao (数据访问层：MyBatis Entity + Mapper + XML + MySQL DDL)
+xiaozhi-dao     (数据访问层：MyBatis Entity + Mapper + XML + MySQL 8 DDL)
      │  api
      ▼
-xiaozhi-common (公共基础层：响应封装 / 错误码 / 枚举 / 配置属性)
+xiaozhi-common  (公共基础层：响应封装 / 错误码 / 枚举 / 全局配置属性)
 ```
 
-## 阿里云百炼（DashScope）全栈语音链路
+## 核心特性
 
-只需配置 **一个 `DASHSCOPE_API_KEY`**，即可同时驱动整条 ESP32 实时语音通话管线：
+- **端云协议严格对齐**：兼容 `xiaozhi-esp32` 官方 `POST /ota` 与 `/ws/xiaozhi`（`Device-Id` 请求头、60ms 裸 Opus 帧、`hello / listen / stt / llm / tts / abort / mcp`）。
+- **低延迟全非阻塞协程流水线**：
+  - `listen(start)` 瞬间同步预建有界音频缓冲 Channel（彻底防前 200ms 丢字）+ 实时流式 Paraformer ASR + 60 秒单次收音超时看门狗；
+  - `qwen-flash` SSE 流式吐字 + 情绪标签剥离联动屏幕表情 + 首句 6 字弱标点激进切句；
+  - 单轮复用 1 条 CosyVoice 双向流 + 纯 JVM `Concentus` 60ms 编码 + `System.nanoTime()` 漂移校准匀速发包；
+  - `abort` / 新唤醒 100ms 级 `turnJob.cancel()` 打断清理；每轮输出 `t0 ~ t3` 耗时埋点。
+- **双向 MCP 工具闭环**：支持握手自动 `tools/list` 发现 ESP32 硬件工具并透传 `tools/call`，内置时间/计算工具；无副作用自动注入防冷场垫话，有副作用强制经过 `PENDING_CONFIRMATION` 二次确认与幂等校验。
+- **多轮记忆与持久化**：未连 MySQL 时自动使用设备级滑动窗口内存记忆；连上 MySQL 后按 `macAddress` 自动续接/创建默认会话持久化。
+- **公网安全与限流**：支持可选 `XIAOZHI_ADMIN_API_KEY` 管理鉴权、`XIAOZHI_WS_TOKEN_SECRET` 设备 HMAC Token 签发校验，以及按设备并发与每分钟轮次限流。
 
-| 环节 | 百炼模型（可在 yml 覆盖） | 实现类 |
-| --- | --- | --- |
-| **ASR 语音识别** | `paraformer-realtime-v2`（WebSocket） | `DashScopeParaformerAsrProvider` |
-| **LLM 流式对话** | `qwen-turbo`（OpenAI 兼容 SSE） | `OpenAiSseLlmProvider` |
-| **实时断句** | 标点切分，降低首字延迟（TTFA） | `SentenceStreamSplitter` |
-| **TTS 语音合成** | `cosyvoice-v2` / `longxiaochun_v2`（WebSocket 流式） | `DashScopeCosyVoiceTtsProvider` |
+## 快速启动
 
-> 未配置 `DASHSCOPE_API_KEY` 时，三个环节都会自动降级为本地 Stub 联调模式，不报错、零成本测试协议闭环。
+### 方式一：本地直接启动（无需 MySQL 即可先体验模拟语音通话）
 
-## 无 ESP32 硬件时的模拟环境测试（开箱即用）
-
-后端内置了 **ESP32-S3 浏览器语音通话模拟器**（`xiaozhi-web/src/main/resources/static/simulator.html`），使用与真实 ESP32 完全一致的 `/ws/xiaozhi` WebSocket 协议（16kHz 16-bit Mono PCM 音频帧 + JSON 信令）。
-
-1. **启动后端**（本地 dev 模式即使尚未配置 MySQL 也可先启动模拟器测试语音通话）：
 ```bash
+# 带上阿里云百炼 Key 启动（不传 Key 也能跑本地 Stub 联调模式）
 DASHSCOPE_API_KEY=sk-你的百炼Key ./gradlew :xiaozhi-web:bootRun
 ```
-2. **浏览器打开模拟器**：
-   访问 `http://localhost:8080/simulator.html`
-3. **测试步骤**：
-   - 点击 **「连接设备」**（自动发送 ESP32 `hello` 握手并显示 `AI 模式：阿里云百炼实时语音`）
-   - 点击 **「开始说话」** 对着电脑麦克风说话，再点击 **「结束说话」** → 实时看到识别字幕、通义千问 SSE 流式回复，并直接听见 CosyVoice 流式语音播报
-   - 播报过程中可随时点 **「打断播报（Abort）」** 测试语音通话打断
 
-## 接入 MySQL 数据库
+启动后访问：
+- **ESP32-S3 语音通话模拟器**：`http://localhost:8080/simulator.html`
+- **设备与智能体管理台**：`http://localhost:8080/admin.html`
 
-准备好 MySQL 8 后，先执行建库建表脚本：
+### 方式二：Docker Compose 一键部署（自动拉起 MySQL 8 + 初始化建表 + 后端服务）
+
 ```bash
-mysql -u root -p < xiaozhi-dao/src/main/resources/db/schema.sql
-```
-启动时传入数据库连接信息即可启用完整的设备/智能体/历史会话持久化：
-```bash
-DB_URL="jdbc:mysql://127.0.0.1:3306/xiaozhi?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Shanghai&characterEncoding=utf8" \
-DB_USERNAME=root \
-DB_PASSWORD=your_password \
 DASHSCOPE_API_KEY=sk-你的百炼Key \
-./gradlew :xiaozhi-web:bootRun
+DB_PASSWORD=your_mysql_password \
+XIAOZHI_ADMIN_API_KEY=your_admin_secret \
+XIAOZHI_WS_TOKEN_SECRET=your_ws_hmac_secret \
+docker compose up -d --build
 ```
 
 ## 编译与测试
 
 ```bash
-./gradlew build
+./gradlew clean build
 ```

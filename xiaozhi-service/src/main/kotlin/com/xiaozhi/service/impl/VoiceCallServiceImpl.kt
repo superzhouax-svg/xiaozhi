@@ -3,6 +3,7 @@ package com.xiaozhi.service.impl
 import com.xiaozhi.common.config.XiaozhiProperties
 import com.xiaozhi.common.enums.MessageRole
 import com.xiaozhi.dao.entity.ChatMessageEntity
+import com.xiaozhi.dao.entity.ChatSessionEntity
 import com.xiaozhi.dao.mapper.AgentMapper
 import com.xiaozhi.dao.mapper.ChatMessageMapper
 import com.xiaozhi.dao.mapper.ChatSessionMapper
@@ -33,6 +34,7 @@ import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
@@ -43,6 +45,7 @@ import org.slf4j.LoggerFactory
 import org.springframework.stereotype.Service
 import java.io.ByteArrayOutputStream
 import java.time.Instant
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 
 @Service
@@ -75,19 +78,14 @@ class VoiceCallServiceImpl(
                 "请在每次回复最开头附带一个情绪标签（如 [happy]、[thinking]、[surprised]、[sad]、[neutral]）。"
     }
 
-    override suspend fun startStreamingAsr(
+    override fun beginStreamingAsr(
         sessionContext: SessionContext,
         onAutoSentenceEnd: ((String) -> Unit)?,
+        onListenTimeout: (() -> Unit)?,
     ) {
         val audioParams = sessionContext.audioParams
         val sampleRate = audioParams.sampleRate.takeIf { it > 0 } ?: OpusAudioDefaults.SAMPLE_RATE
         val inputFormat = audioParams.resolvedInputFormat()
-
-        val asrSession = asrProvider.openStreamingSession(
-            sampleRate = sampleRate,
-            language = properties.ai.asr.language,
-            onAutoSentenceEnd = onAutoSentenceEnd,
-        )
         val decoder = if (inputFormat == "opus") {
             OpusStreamDecoder(
                 sampleRate = sampleRate,
@@ -98,19 +96,44 @@ class VoiceCallServiceImpl(
             null
         }
 
-        val handle = sessionContext.attachStreamingAsr(asrSession, decoder)
+        // 1. 同步预创建有界音频帧 Channel，确保 listen(start) 后前 200ms 音频零丢帧
+        val handle = sessionContext.prepareStreamingAsr(decoder)
+
+        // 2. 异步建连流式 ASR 并顺序消费预缓存与实时音频帧
         handle.feederJob = sessionContext.sessionScope.launch(CoroutineName("asr-feeder-${sessionContext.wsSessionId}")) {
             try {
+                val asrSession = asrProvider.openStreamingSession(
+                    sampleRate = sampleRate,
+                    language = properties.ai.asr.language,
+                    onAutoSentenceEnd = onAutoSentenceEnd,
+                )
+                handle.completeSession(asrSession)
+
                 for (frame in handle.channel()) {
                     val pcm = handle.opusDecoder?.decodeOpusFrame(frame) ?: frame
                     if (pcm.isNotEmpty()) {
-                        handle.session.sendPcmChunk(pcm)
+                        asrSession.sendPcmChunk(pcm)
                     }
                 }
-            } catch (_: CancellationException) {
-                // normal abort
+            } catch (ex: CancellationException) {
+                handle.failSession(ex)
+                throw ex
             } catch (ex: Exception) {
-                log.warn("Streaming ASR audio feed interrupted for wsSessionId={}: {}", sessionContext.wsSessionId, ex.message)
+                handle.failSession(ex)
+                log.warn("Streaming ASR session failed for wsSessionId={}: {}", sessionContext.wsSessionId, ex.message)
+            }
+        }
+
+        // 3. 单次收音最大时长看门狗（防 ESP32 断网导致上游 ASR 空挂计费）
+        val maxListenMs = properties.ai.asr.maxListenSeconds.coerceAtLeast(5L) * 1000L
+        handle.watchdogJob = sessionContext.sessionScope.launch(CoroutineName("asr-watchdog-${sessionContext.wsSessionId}")) {
+            delay(maxListenMs)
+            if (sessionContext.currentStreamingAsr() === handle && sessionContext.state.value is DeviceSessionState.Listening) {
+                log.warn("Max listen duration ({}s) exceeded for wsSessionId={}; cancelling ASR", properties.ai.asr.maxListenSeconds, sessionContext.wsSessionId)
+                sessionContext.cancelStreamingAsr()
+                sessionContext.resetUplinkAudio()
+                sessionContext.transitionTo(DeviceSessionState.Idle)
+                onListenTimeout?.invoke()
             }
         }
     }
@@ -127,8 +150,9 @@ class VoiceCallServiceImpl(
         }
 
         val recognizedText = try {
-            activeAsr.closeAndJoinFeeder()
-            activeAsr.session.finishAndAwaitTranscript().trim()
+            activeAsr.closeFramesAndJoinFeeder()
+            val asrSession = activeAsr.awaitSession()
+            asrSession.finishAndAwaitTranscript().trim()
         } catch (ex: CancellationException) {
             activeAsr.cancel()
             throw ex
@@ -213,7 +237,6 @@ class VoiceCallServiceImpl(
             return turn.metrics
         }
 
-        // 若处于副作用 MCP 工具二次确认态，优先处理用户确认/取消指令
         val pendingState = sessionContext.state.value as? DeviceSessionState.PendingConfirmation
         if (pendingState != null) {
             handleConfirmationReply(sessionContext, turn, pendingState, cleaned, sink)
@@ -252,7 +275,6 @@ class VoiceCallServiceImpl(
             return turn.metrics
         }
 
-        // 若大模型触发了 tool_calls，无缝衔接 MCP 工具调用（防冷场垫话 / 二次确认）
         if (capturedToolCalls.isNotEmpty()) {
             handleMcpToolCall(sessionContext, turn, capturedToolCalls.first(), sink)
             sink.onMetrics(turn.metrics)
@@ -366,9 +388,16 @@ class VoiceCallServiceImpl(
         ttsVoice: String,
         sink: VoiceCallSink,
     ) {
+        val isDeviceTool = sessionContext.discoveredDeviceTools.any { it.name == toolCall.toolName }
+        val deviceInvoker = sessionContext.deviceMcpInvoker
+
         val fillerAndResultFlow = flow {
             emit(fillerPhrase)
-            val toolResult = mcpToolExecutor.execute(toolCall)
+            val toolResult = if (isDeviceTool && deviceInvoker != null) {
+                deviceInvoker(toolCall)
+            } else {
+                mcpToolExecutor.execute(toolCall)
+            }
             emit(toolResult)
         }
         val spoken = executeThreeCoroutinePipeline(
@@ -388,12 +417,6 @@ class VoiceCallServiceImpl(
         }
     }
 
-    /**
-     * 核心三协程有界 Channel 流水线：
-     * Coroutine 1: LLM SSE 拉取 + 情绪标签剥离 + 首句激进切句 -> sentenceChannel(8)
-     * Coroutine 2: 单条 CosyVoice 双向流连续合成 + Concentus 60ms Opus 编码 -> audioChannel(64)
-     * Coroutine 3: 60ms nanoTime 匀速发包器 -> Binary 帧下发
-     */
     private suspend fun executeThreeCoroutinePipeline(
         sessionContext: SessionContext,
         turn: SessionContext.TurnHandle,
@@ -415,7 +438,6 @@ class VoiceCallServiceImpl(
 
         try {
             coroutineScope {
-                // 协程 1：LLM SSE 流式拉取 + 情绪标签解析 + 首句激进切句
                 val llmJob = launch(CoroutineName("turn-llm-${turn.turnId}")) {
                     val emotionParser = EmotionTagParser()
                     try {
@@ -458,7 +480,6 @@ class VoiceCallServiceImpl(
                     }
                 }
 
-                // 协程 2：单条 CosyVoice 双向流连续合成 + Concentus 60ms Opus 编码（或 PCM 60ms 切帧）
                 val ttsJob = launch(CoroutineName("turn-tts-${turn.turnId}")) {
                     val opusEncoder = if (outputFormat == "opus") {
                         OpusStreamEncoder(
@@ -500,7 +521,6 @@ class VoiceCallServiceImpl(
                     }
                 }
 
-                // 协程 3：60ms nanoTime 漂移校准匀速发包器
                 val pacerJob = launch(CoroutineName("turn-pacer-${turn.turnId}")) {
                     val pacer = AudioFramePacer(frameDurationMs = frameDurationMs.toLong())
                     pacer.pace(
@@ -571,10 +591,31 @@ class VoiceCallServiceImpl(
 
         if ((!sessionKey.isNullOrBlank() || !macAddress.isNullOrBlank()) && System.nanoTime() >= dbBackoffUntilNanos.get()) {
             try {
-                val session = sessionKey?.takeIf { it.isNotBlank() }?.let { sessionMapper.selectBySessionKey(it) }
                 val device = macAddress?.takeIf { it.isNotBlank() }?.let {
                     deviceMapper.selectByMacAddress(it.trim().uppercase())
                 }
+                var session = sessionKey?.takeIf { it.isNotBlank() }?.let { sessionMapper.selectBySessionKey(it) }
+
+                // 若设备已注册在 MySQL 且端侧未传 session_key，自动续接或创建默认持久化会话
+                if (session == null && device?.id != null) {
+                    val deviceId = requireNotNull(device.id)
+                    session = sessionMapper.selectPageByDeviceId(deviceId, 0L, 1).firstOrNull()
+                        ?: run {
+                            val now = Instant.now()
+                            val created = ChatSessionEntity(
+                                sessionKey = UUID.randomUUID().toString().replace("-", ""),
+                                deviceId = deviceId,
+                                agentId = device.agentId,
+                                title = "默认语音会话",
+                                createdAt = now,
+                                updatedAt = now,
+                            )
+                            sessionMapper.insert(created)
+                            created
+                        }
+                    sessionContext.chatSessionKey = session.sessionKey
+                }
+
                 val agentId = session?.agentId ?: device?.agentId
                 val agent = agentId?.let { agentMapper.selectById(it) }
 
@@ -613,10 +654,14 @@ class VoiceCallServiceImpl(
             }
         }
 
-        // 若未绑定 MySQL 历史会话，自动使用内存滑动窗口保持多轮记忆
         if (history.isEmpty()) {
             history = memoryStore.getRecent(sessionContext.memoryKey(), properties.ai.maxContextMessages)
         }
+
+        // 合并服务端内置 MCP 工具与 ESP32 端侧动态发现的硬件工具（同名以端侧硬件为准）
+        val mergedTools = LinkedHashMap<String, com.xiaozhi.service.ai.llm.LlmToolDefinition>()
+        mcpToolExecutor.availableTools().forEach { mergedTools[it.name] = it }
+        sessionContext.discoveredDeviceTools.forEach { mergedTools[it.name] = it }
 
         VoiceTurnContext(
             sessionId = sessionId,
@@ -627,7 +672,7 @@ class VoiceCallServiceImpl(
                 history = history,
                 userInput = userText,
                 temperature = properties.ai.llm.temperature,
-                tools = mcpToolExecutor.availableTools(),
+                tools = mergedTools.values.toList(),
             ),
         )
     }

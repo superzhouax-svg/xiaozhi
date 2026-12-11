@@ -10,6 +10,7 @@ data class XiaozhiProperties(
     val websocket: WebSocketProperties = WebSocketProperties(),
     val ota: OtaProperties = OtaProperties(),
     val ai: AiProperties = AiProperties(),
+    val security: SecurityProperties = SecurityProperties(),
     val cors: CorsProperties = CorsProperties(),
 ) {
     data class WebSocketProperties(
@@ -65,11 +66,23 @@ data class XiaozhiProperties(
             val defaultModel: String = "paraformer-realtime-v2",
             val sampleRate: Int = 16000,
             val language: String = "zh",
+            val maxListenSeconds: Long = 60,
         )
 
         /** 优先取各能力独立 Key，未单独配置时统一复用百炼 DASHSCOPE_API_KEY */
         fun resolveLlmApiKey(): String = llm.apiKey.ifBlank { dashscope.apiKey }
     }
+
+    /**
+     * 安全鉴权与限流防刷配置（留空默认放行方便本地开发，公网部署配置环境变量即生效）
+     */
+    data class SecurityProperties(
+        val adminApiKey: String = "",
+        val wsTokenSecret: String = "",
+        val wsTokenTtlHours: Long = 24,
+        val maxConcurrentSessionsPerDevice: Int = 2,
+        val maxTurnsPerMinutePerDevice: Int = 20,
+    )
 
     data class CorsProperties(
         val allowedOriginPatterns: List<String> = listOf("*"),

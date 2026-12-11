@@ -74,6 +74,14 @@ xiaozhi:
       default-model: ${XIAOZHI_ASR_MODEL:paraformer-realtime-v2}
       sample-rate: 16000
       language: zh
+      max-listen-seconds: ${XIAOZHI_ASR_MAX_LISTEN_SECONDS:60}
+  security:
+    # 留空默认放行方便本地开发；公网部署配置环境变量即自动开启鉴权与限流保护
+    admin-api-key: ${XIAOZHI_ADMIN_API_KEY:}
+    ws-token-secret: ${XIAOZHI_WS_TOKEN_SECRET:}
+    ws-token-ttl-hours: 24
+    max-concurrent-sessions-per-device: 2
+    max-turns-per-minute-per-device: 20
   cors:
     allowed-origin-patterns:
       - "*"

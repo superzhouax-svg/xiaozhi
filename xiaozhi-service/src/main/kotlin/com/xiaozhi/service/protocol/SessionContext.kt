@@ -1,8 +1,11 @@
 package com.xiaozhi.service.protocol
 
+import com.fasterxml.jackson.databind.JsonNode
 import com.xiaozhi.service.ai.asr.StreamingAsrSession
 import com.xiaozhi.service.ai.audio.OpusStreamDecoder
+import com.xiaozhi.service.ai.llm.LlmToolDefinition
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
@@ -20,14 +23,15 @@ import org.slf4j.LoggerFactory
 import java.io.ByteArrayOutputStream
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 /**
  * 单路 WebSocket 连接上下文：
  * - 显式状态机 StateFlow<DeviceSessionState>
  * - 对话轮次 turnJob = SupervisorJob(sessionJob) 协程树隔离，支持 100ms 级打断清理
- * - 实时流式 ASR 会话与有状态 Opus 解码器绑定，实现边说边识别
- * - 支持动态音色 / 人设覆盖以及 MCP 副作用工具二次确认与幂等键记录
+ * - 同步创建有界流式 ASR 帧缓冲 Channel，彻底消除 listen(start) 握手前 200ms 丢帧吞字
+ * - 双向 MCP JSON-RPC 2.0 挂起路由表与动态发现的端侧硬件工具清单
  */
 class SessionContext(
     val wsSessionId: String,
@@ -57,12 +61,23 @@ class SessionContext(
     @Volatile
     var audioParams: AudioParams = initialAudioParams
 
+    /** ESP32 端侧通过 MCP tools/list 上报的硬件工具清单 */
+    @Volatile
+    var discoveredDeviceTools: List<LlmToolDefinition> = emptyList()
+
+    /** 由 WebSocket 接入层注入的端侧 MCP 工具调用回调，实现 Service 与传输层解耦 */
+    @Volatile
+    var deviceMcpInvoker: (suspend (McpToolCall) -> String)? = null
+
     /** 确保单路连接上 WebSocket 发送严格有序且无并发冲突 */
     val sendMutex: Mutex = Mutex()
 
     private val activeTurnRef = AtomicReference<TurnHandle?>(null)
     private val activeAsrRef = AtomicReference<ActiveAsrHandle?>(null)
     private val executedIdempotencyKeys = ConcurrentHashMap.newKeySet<String>()
+    private val pendingMcpRpc = ConcurrentHashMap<String, CompletableDeferred<JsonNode>>()
+    private val mcpRpcIdCounter = AtomicInteger(1)
+
     private val uplinkAudioLock = Any()
     private val uplinkAudioFrames = mutableListOf<ByteArray>()
     private val uplinkRawBuffer = ByteArrayOutputStream()
@@ -114,10 +129,12 @@ class SessionContext(
         return previous.turnId
     }
 
-    /** 绑定本轮实时流式 ASR 会话（用于 listen(start) 边说边识别） */
-    fun attachStreamingAsr(session: StreamingAsrSession, opusDecoder: OpusStreamDecoder?): ActiveAsrHandle {
+    /**
+     * 同步创建流式 ASR 帧缓冲句柄（在 listen(start) 收到瞬间立即可接收前导帧，不等上游 WebSocket 握手）
+     */
+    fun prepareStreamingAsr(opusDecoder: OpusStreamDecoder?): ActiveAsrHandle {
         cancelStreamingAsr()
-        val handle = ActiveAsrHandle(session = session, opusDecoder = opusDecoder)
+        val handle = ActiveAsrHandle(opusDecoder = opusDecoder)
         activeAsrRef.set(handle)
         return handle
     }
@@ -148,8 +165,10 @@ class SessionContext(
             uplinkAudioFrames.add(frame)
             uplinkRawBuffer.write(frame)
             uplinkTotalBytes += frame.size
-            return true
         }
+        // 同步向预创建的有界流式 ASR Channel 投递，确保握手期间前 200ms 零丢帧
+        activeAsrRef.get()?.enqueueFrame(frame)
+        return true
     }
 
     fun drainUplinkAudioFrames(): List<ByteArray> = synchronized(uplinkAudioLock) {
@@ -158,6 +177,24 @@ class SessionContext(
         uplinkRawBuffer.reset()
         uplinkTotalBytes = 0
         snapshot
+    }
+
+    /** 分配并注册一个 MCP JSON-RPC 2.0 挂起请求 */
+    fun registerMcpRpcRequest(): Pair<Int, CompletableDeferred<JsonNode>> {
+        val id = mcpRpcIdCounter.getAndIncrement()
+        val deferred = CompletableDeferred<JsonNode>()
+        pendingMcpRpc[id.toString()] = deferred
+        return id to deferred
+    }
+
+    /** 收到端侧 MCP JSON-RPC 2.0 响应时唤醒对应挂起协程 */
+    fun completeMcpRpcResponse(id: String, payload: JsonNode): Boolean {
+        val deferred = pendingMcpRpc.remove(id) ?: return false
+        return deferred.complete(payload)
+    }
+
+    fun removeMcpRpcRequest(id: String) {
+        pendingMcpRpc.remove(id)?.cancel()
     }
 
     fun markIdempotencyExecuted(key: String): Boolean = executedIdempotencyKeys.add(key)
@@ -172,30 +209,51 @@ class SessionContext(
         cancelStreamingAsr()
         cancelCurrentTurn("ws_closed")
         resetUplinkAudio()
+        pendingMcpRpc.values.forEach { it.cancel(CancellationException("WebSocket closed")) }
+        pendingMcpRpc.clear()
         sessionScope.cancel(CancellationException("WebSocket session closed"))
     }
 
     class ActiveAsrHandle(
-        val session: StreamingAsrSession,
         val opusDecoder: OpusStreamDecoder?,
     ) {
-        private val frameChannel = Channel<ByteArray>(capacity = 128)
+        private val frameChannel = Channel<ByteArray>(capacity = 256)
+        private val sessionDeferred = CompletableDeferred<StreamingAsrSession>()
+        private val sessionRef = AtomicReference<StreamingAsrSession?>(null)
+
         @Volatile
         var feederJob: Job? = null
+
+        @Volatile
+        var watchdogJob: Job? = null
 
         fun enqueueFrame(frame: ByteArray): Boolean = frameChannel.trySend(frame).isSuccess
 
         fun channel(): Channel<ByteArray> = frameChannel
 
-        suspend fun closeAndJoinFeeder() {
+        fun completeSession(session: StreamingAsrSession) {
+            sessionRef.set(session)
+            sessionDeferred.complete(session)
+        }
+
+        fun failSession(cause: Throwable) {
+            sessionDeferred.completeExceptionally(cause)
+        }
+
+        suspend fun awaitSession(): StreamingAsrSession = sessionDeferred.await()
+
+        suspend fun closeFramesAndJoinFeeder() {
+            watchdogJob?.cancel()
             frameChannel.close()
             feederJob?.join()
         }
 
         fun cancel() {
+            watchdogJob?.cancel()
             frameChannel.cancel(CancellationException("ASR session cancelled"))
             feederJob?.cancel()
-            session.cancel()
+            sessionRef.getAndSet(null)?.let { runCatching { it.cancel() } }
+            sessionDeferred.cancel(CancellationException("ASR session cancelled"))
         }
     }
 

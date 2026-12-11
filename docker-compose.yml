@@ -1,0 +1,43 @@
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: xiaozhi-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DB_PASSWORD:-xiaozhi_root_123}
+      MYSQL_DATABASE: xiaozhi
+      TZ: Asia/Shanghai
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./xiaozhi-dao/src/main/resources/db/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-p${DB_PASSWORD:-xiaozhi_root_123}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  xiaozhi-backend:
+    build: .
+    container_name: xiaozhi-backend
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+    ports:
+      - "${SERVER_PORT:-8080}:8080"
+    environment:
+      SPRING_PROFILES_ACTIVE: prod
+      DB_URL: jdbc:mysql://mysql:3306/xiaozhi?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Shanghai&characterEncoding=utf8
+      DB_USERNAME: root
+      DB_PASSWORD: ${DB_PASSWORD:-xiaozhi_root_123}
+      DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:-}
+      XIAOZHI_LLM_MODEL: ${XIAOZHI_LLM_MODEL:-qwen-flash}
+      XIAOZHI_TTS_VOICE: ${XIAOZHI_TTS_VOICE:-longxiaochun_v2}
+      XIAOZHI_WS_PUBLIC_URL: ${XIAOZHI_WS_PUBLIC_URL:-ws://localhost:8080/ws/xiaozhi}
+      XIAOZHI_ADMIN_API_KEY: ${XIAOZHI_ADMIN_API_KEY:-}
+      XIAOZHI_WS_TOKEN_SECRET: ${XIAOZHI_WS_TOKEN_SECRET:-}
+
+volumes:
+  mysql_data:

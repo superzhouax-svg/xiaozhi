@@ -23,6 +23,8 @@ import com.xiaozhi.service.model.vo.DeviceVO
 import com.xiaozhi.service.model.vo.FirmwareInfoVO
 import com.xiaozhi.service.model.vo.OtaCheckVO
 import com.xiaozhi.web.config.GlobalExceptionHandler
+import com.xiaozhi.web.security.AdminAuthInterceptor
+import com.xiaozhi.web.security.DeviceTokenService
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.mockito.Mockito.`when`
@@ -54,7 +56,7 @@ import java.time.Instant
         ChatController::class,
     ],
 )
-@Import(GlobalExceptionHandler::class)
+@Import(GlobalExceptionHandler::class, DeviceTokenService::class, AdminAuthInterceptor::class)
 @EnableConfigurationProperties(XiaozhiProperties::class)
 class XiaozhiApiIntegrationTest {
 

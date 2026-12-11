@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>小智后端管理台</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --border: #334155;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --primary: #38bdf8;
+      --success: #22c55e;
+      --danger: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+    header {
+      padding: 14px 24px;
+      border-bottom: 1px solid var(--border);
+      background: #0b1220;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+    header h1 { margin: 0; font-size: 18px; }
+    .nav { display: flex; gap: 10px; align-items: center; }
+    a { color: var(--primary); text-decoration: none; font-size: 13px; }
+    main { max-width: 1280px; margin: 20px auto; padding: 0 20px; display: grid; gap: 18px; }
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+    @media (max-width: 900px) { .grid-2 { grid-template-columns: 1fr; } }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .card h2 { margin: 0; font-size: 14px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; }
+    input, select, textarea {
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #0f172a;
+      color: var(--text);
+      font-size: 13px;
+      font-family: inherit;
+    }
+    textarea { width: 100%; min-height: 60px; resize: vertical; }
+    button {
+      padding: 8px 14px;
+      border-radius: 8px;
+      border: none;
+      font-weight: 600;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    .btn-primary { background: var(--primary); color: #082f49; }
+    .btn-success { background: var(--success); color: #052e16; }
+    .btn-danger { background: var(--danger); color: #fff; padding: 4px 10px; font-size: 12px; }
+    .btn-ghost { background: #334155; color: var(--text); }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; }
+    .toast {
+      font-size: 13px;
+      padding: 8px 12px;
+      border-radius: 8px;
+      background: #0b1220;
+      border: 1px solid var(--border);
+      color: var(--primary);
+    }
+  </style>
+</head>
+<body>
+<header>
+  <h1>⚙️ 小智后端管理台（设备 / 激活码 / 智能体）</h1>
+  <div class="nav">
+    <input id="apiKeyInput" type="password" placeholder="可选：X-API-Key" style="width:180px" />
+    <button class="btn-ghost" onclick="refreshAll()">刷新数据</button>
+    <a href="/simulator.html">🎙️ 打开 ESP32 语音模拟器 →</a>
+  </div>
+</header>
+
+<main>
+  <div id="toast" class="toast">提示：连接 MySQL 后可在此管理设备、认领 6 位激活码与配置智能体人设。</div>
+
+  <div class="grid-2">
+    <!-- 6 位激活码认领设备 -->
+    <section class="card">
+      <h2>1. 输入 6 位激活码认领 ESP32 设备</h2>
+      <div class="row">
+        <input id="actCode" placeholder="6 位激活码（来自 /ota）" maxlength="6" style="width:160px" />
+        <input id="actName" placeholder="设备名称（如：客厅小智）" style="flex:1" />
+        <input id="actAgentId" placeholder="智能体 ID（可选）" style="width:120px" />
+        <button class="btn-success" onclick="activateDevice()">激活绑定</button>
+      </div>
+    </section>
+
+    <!-- 新建智能体 -->
+    <section class="card">
+      <h2>2. 新建智能体人设</h2>
+      <div class="row">
+        <input id="agentName" placeholder="智能体名称" style="flex:1" />
+        <input id="agentModel" placeholder="LLM 模型" value="qwen-flash" style="width:130px" />
+        <select id="agentVoice" style="width:140px">
+          <option value="longxiaochun_v2">龙小淳</option>
+          <option value="longwan_v2">龙婉</option>
+          <option value="longcheng_v2">龙橙</option>
+          <option value="longlaotie_v2">龙老铁</option>
+          <option value="longshuo_v2">龙硕</option>
+        </select>
+      </div>
+      <textarea id="agentPrompt" placeholder="系统提示词（例如：你是小智，用简短幽默的口语回答问题）"></textarea>
+      <div class="row">
+        <button class="btn-primary" onclick="createAgent()">创建智能体</button>
+      </div>
+    </section>
+  </div>
+
+  <!-- 设备列表 -->
+  <section class="card">
+    <h2>已注册设备列表</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>ID</th><th>设备名称</th><th>MAC 地址</th><th>主板 / 固件</th><th>绑定智能体</th><th>状态</th><th>操作</th>
+        </tr>
+      </thead>
+      <tbody id="deviceTbody">
+        <tr><td colspan="7" style="color:var(--muted)">暂无数据</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <!-- 智能体列表 -->
+  <section class="card">
+    <h2>智能体人设列表</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>ID</th><th>名称</th><th>LLM 模型</th><th>TTS 音色</th><th>系统提示词</th><th>操作</th>
+        </tr>
+      </thead>
+      <tbody id="agentTbody">
+        <tr><td colspan="6" style="color:var(--muted)">暂无数据</td></tr>
+      </tbody>
+    </table>
+  </section>
+</main>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+
+  function showToast(msg, isError = false) {
+    const el = $('toast');
+    el.textContent = msg;
+    el.style.color = isError ? '#fca5a5' : '#38bdf8';
+  }
+
+  function authHeaders() {
+    const headers = { 'Content-Type': 'application/json' };
+    const key = $('apiKeyInput').value.trim();
+    if (key) headers['X-API-Key'] = key;
+    return headers;
+  }
+
+  async function api(url, options = {}) {
+    const resp = await fetch(url, { ...options, headers: { ...authHeaders(), ...(options.headers || {}) } });
+    const data = await resp.json();
+    if (!resp.ok || data.code !== 0) {
+      throw new Error(data.message || `HTTP ${resp.status}`);
+    }
+    return data.data;
+  }
+
+  async function loadDevices() {
+    const page = await api('/api/v1/devices?page=0&size=50');
+    const items = page.items || [];
+    $('deviceTbody').innerHTML = items.length === 0
+      ? '<tr><td colspan="7" style="color:var(--muted)">暂无已注册设备</td></tr>'
+      : items.map((d) => `
+          <tr>
+            <td>${d.id}</td>
+            <td>${escapeHtml(d.deviceName)}</td>
+            <td><code>${escapeHtml(d.macAddress)}</code></td>
+            <td>${escapeHtml(d.boardType)} / ${escapeHtml(d.firmwareVersion)}</td>
+            <td>${d.agentId ?? '-'}</td>
+            <td>${escapeHtml(d.status)}</td>
+            <td><button class="btn-danger" onclick="deleteDevice(${d.id})">删除</button></td>
+          </tr>
+        `).join('');
+  }
+
+  async function loadAgents() {
+    const page = await api('/api/v1/agents?page=0&size=50');
+    const items = page.items || [];
+    $('agentTbody').innerHTML = items.length === 0
+      ? '<tr><td colspan="6" style="color:var(--muted)">暂无智能体</td></tr>'
+      : items.map((a) => `
+          <tr>
+            <td>${a.id}</td>
+            <td>${escapeHtml(a.name)}</td>
+            <td><code>${escapeHtml(a.llmModel)}</code></td>
+            <td><code>${escapeHtml(a.ttsVoice)}</code></td>
+            <td style="max-width:360px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(a.systemPrompt)}</td>
+            <td><button class="btn-danger" onclick="deleteAgent(${a.id})">删除</button></td>
+          </tr>
+        `).join('');
+  }
+
+  async function activateDevice() {
+    try {
+      const body = {
+        activationCode: $('actCode').value.trim(),
+        deviceName: $('actName').value.trim(),
+        agentId: $('actAgentId').value.trim() ? Number($('actAgentId').value.trim()) : null,
+      };
+      const dev = await api('/api/v1/devices/activate', { method: 'POST', body: JSON.stringify(body) });
+      showToast(`设备激活成功：${dev.deviceName} (${dev.macAddress})`);
+      $('actCode').value = '';
+      $('actName').value = '';
+      await loadDevices();
+    } catch (e) {
+      showToast(`激活失败：${e.message}`, true);
+    }
+  }
+
+  async function createAgent() {
+    try {
+      const body = {
+        name: $('agentName').value.trim(),
+        llmModel: $('agentModel').value.trim(),
+        ttsVoice: $('agentVoice').value,
+        systemPrompt: $('agentPrompt').value.trim(),
+      };
+      const a = await api('/api/v1/agents', { method: 'POST', body: JSON.stringify(body) });
+      showToast(`智能体创建成功：${a.name} (ID=${a.id})`);
+      $('agentName').value = '';
+      $('agentPrompt').value = '';
+      await loadAgents();
+    } catch (e) {
+      showToast(`创建失败：${e.message}`, true);
+    }
+  }
+
+  async function deleteDevice(id) {
+    try {
+      await api(`/api/v1/devices/${id}`, { method: 'DELETE' });
+      showToast(`设备 #${id} 已删除`);
+      await loadDevices();
+    } catch (e) {
+      showToast(`删除失败：${e.message}`, true);
+    }
+  }
+
+  async function deleteAgent(id) {
+    try {
+      await api(`/api/v1/agents/${id}`, { method: 'DELETE' });
+      showToast(`智能体 #${id} 已删除`);
+      await loadAgents();
+    } catch (e) {
+      showToast(`删除失败：${e.message}`, true);
+    }
+  }
+
+  async function refreshAll() {
+    try {
+      await Promise.all([loadDevices(), loadAgents()]);
+      showToast('数据已刷新');
+    } catch (e) {
+      showToast(`加载失败（若尚未连接 MySQL 可先使用语音模拟器）：${e.message}`, true);
+    }
+  }
+
+  function escapeHtml(s) {
+    return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+
+  refreshAll();
+</script>
+</body>
+</html>

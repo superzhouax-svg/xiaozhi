@@ -23,16 +23,17 @@ interface VoiceCallSink {
  */
 interface VoiceCallService {
     /**
-     * 在 listen(start) 时立即打开实时流式 ASR 会话，边收音频边识别（压低 300~600ms 延迟）。
-     * 当 mode="auto" 时，检测到完整句子结束自动触发 onAutoSentenceEnd 回调。
+     * 在 listen(start) 瞬间同步预建有界流式 ASR 帧缓冲并异步建连百炼 Paraformer，
+     * 彻底消除前 200ms 握手丢帧吞字，并挂载单次收音最大时长看门狗（防断网空挂计费）。
      */
-    suspend fun startStreamingAsr(
+    fun beginStreamingAsr(
         sessionContext: SessionContext,
         onAutoSentenceEnd: ((String) -> Unit)? = null,
+        onListenTimeout: (() -> Unit)? = null,
     )
 
     /**
-     * 结束流式 ASR 并立刻进入三协程语音回复流水线（优先使用流式 ASR 结果，未开启流式会话时自动兜底解码 uplinkFrames）
+     * 结束流式 ASR 并立刻进入三协程语音回复流水线（优先消费流式 ASR 结果，未开启时兜底解码 fallbackUplinkFrames）
      */
     suspend fun finishStreamingVoiceTurn(
         sessionContext: SessionContext,
@@ -52,7 +53,7 @@ interface VoiceCallService {
     ): TurnMetrics
 
     /**
-     * 处理文本输入（或 ASR 识别文本），经大模型 SSE + 情绪解析 + MCP 工具闭环 + 单条 CosyVoice 双向流语音回复
+     * 处理文本输入（或 ASR 识别文本），经大模型 SSE + 情绪解析 + 双向 MCP 工具闭环 + 单条 CosyVoice 双向流语音回复
      */
     suspend fun runTextToVoiceTurn(
         sessionContext: SessionContext,

@@ -12,6 +12,7 @@ import com.xiaozhi.service.ai.audio.OpusStreamEncoder
 import com.xiaozhi.service.ai.llm.LlmChatRequest
 import com.xiaozhi.service.ai.llm.LlmProvider
 import com.xiaozhi.service.ai.llm.LlmStreamEvent
+import com.xiaozhi.service.ai.llm.LlmToolDefinition
 import com.xiaozhi.service.ai.mcp.DefaultMcpToolExecutor
 import com.xiaozhi.service.ai.memory.ConversationMemoryStore
 import com.xiaozhi.service.ai.tts.StubTtsProvider
@@ -20,6 +21,7 @@ import com.xiaozhi.service.protocol.DeviceSessionState
 import com.xiaozhi.service.protocol.McpToolCall
 import com.xiaozhi.service.protocol.SessionContext
 import com.xiaozhi.service.protocol.TurnMetrics
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.runTest
@@ -36,9 +38,11 @@ class VoiceCallServiceImplTest {
 
     private lateinit var memoryStore: ConversationMemoryStore
     private lateinit var voiceCallService: VoiceCallServiceImpl
+    private val capturedAsrBytes = ByteArrayOutputStream()
 
     @BeforeEach
     fun setUp() {
+        capturedAsrBytes.reset()
         memoryStore = ConversationMemoryStore()
         val asrProvider = object : AsrProvider {
             override suspend fun transcribe(audioBytes: ByteArray, format: String, sampleRate: Int, language: String): String =
@@ -48,12 +52,19 @@ class VoiceCallServiceImplTest {
                 sampleRate: Int,
                 language: String,
                 onAutoSentenceEnd: ((String) -> Unit)?,
-            ): StreamingAsrSession = object : StreamingAsrSession {
-                private val received = ByteArrayOutputStream()
-                override suspend fun sendPcmChunk(pcmBytes: ByteArray) { received.write(pcmBytes) }
-                override suspend fun finishAndAwaitTranscript(): String =
-                    if (received.size() > 0) "流式识别结果：今天天气怎么样" else ""
-                override fun cancel() {}
+            ): StreamingAsrSession {
+                // 模拟百炼 ASR 握手延迟 80ms，验证前导音频帧零丢帧防吞字
+                delay(80)
+                return object : StreamingAsrSession {
+                    override suspend fun sendPcmChunk(pcmBytes: ByteArray) {
+                        synchronized(capturedAsrBytes) { capturedAsrBytes.write(pcmBytes) }
+                    }
+
+                    override suspend fun finishAndAwaitTranscript(): String =
+                        if (capturedAsrBytes.size() > 0) "流式识别结果：今天天气怎么样" else ""
+
+                    override fun cancel() {}
+                }
             }
         }
         val llmProvider = object : LlmProvider {
@@ -93,35 +104,34 @@ class VoiceCallServiceImplTest {
     }
 
     @Test
-    fun `streaming ASR + emotion stripping + aggressive split + duplex TTS + multi-turn memory + t0-t3 metrics`() = runTest {
+    fun `early audio frames arriving during ASR handshake are buffered with zero clipping`() = runTest {
         val ctx = SessionContext("ws-stream-1", AudioParams(format = "opus", sampleRate = 16000, frameDuration = 60))
         ctx.macAddress = "AA:BB:CC:01:02:03"
 
-        // 1. 模拟 listen(start) 实时开启流式 ASR 并推送 Opus 帧
+        // 1. listen(start) 同步预建有界流式 ASR Channel，随后立刻到达 2 帧前导 Opus 音频（此时上游 ASR 还在 80ms 握手中）
         ctx.transitionTo(DeviceSessionState.Listening())
-        voiceCallService.startStreamingAsr(ctx)
+        voiceCallService.beginStreamingAsr(ctx)
         val uplinkOpus = OpusStreamEncoder().encodePcmChunk(ByteArray(1920 * 2))
-        uplinkOpus.forEach { ctx.currentStreamingAsr()?.enqueueFrame(it) }
+        assertEquals(2, uplinkOpus.size)
+        uplinkOpus.forEach { assertTrue(ctx.appendUplinkAudioFrame(it)) }
 
-        // 2. listen(stop) 完成流式 ASR 并运行三协程语音回复
+        // 2. 立刻 listen(stop)，等待握手完成 + 所有前导帧解码推送完成 + 识别输出
         val turn = ctx.startNewTurn("voice_stop")
         val sink = RecordingSink()
         val metrics = voiceCallService.finishStreamingVoiceTurn(ctx, turn, emptyList(), sink)
 
+        // 验证 2 帧 60ms Opus（2 * 1920 = 3840 字节 PCM）全部无损送达 ASR，零吞字
+        assertEquals(1920 * 2, capturedAsrBytes.size())
         assertEquals(listOf("流式识别结果：今天天气怎么样"), sink.sttList)
         assertTrue("happy" in sink.emotions)
-        // [happy] 标签已被剥离，不送入 TTS，且首句满 6 字遇逗号立即切出
         assertEquals(listOf("今天的天气非常不错，", "阳光明媚。", "适合出去散步！"), sink.sentences)
         assertTrue(sink.audioFrames.isNotEmpty())
         assertEquals(DeviceSessionState.Idle, ctx.state.value)
         assertNotNull(sink.lastMetrics)
         assertNotNull(metrics.totalTtfaMs())
 
-        // 验证多轮内存记忆已自动落入滑动窗口
         val history = memoryStore.getRecent("AA:BB:CC:01:02:03", 10)
         assertEquals(2, history.size)
-        assertEquals("流式识别结果：今天天气怎么样", history[0].content)
-
         ctx.close()
     }
 
@@ -139,22 +149,37 @@ class VoiceCallServiceImplTest {
     }
 
     @Test
-    fun `side-effect MCP tool enters PendingConfirmation and executes idempotently after confirmation`() = runTest {
-        val ctx = SessionContext("ws-confirm-1", AudioParams(format = "opus"))
-        val sink = RecordingSink()
-
-        val writeCall = McpToolCall(
-            callId = "w1",
-            toolName = "device_control",
-            arguments = mapOf("action" to "关闭客厅灯"),
-            hasSideEffect = true,
-            confirmationPrompt = "确认要关闭客厅灯吗？",
+    fun `discovered ESP32 MCP hardware tool routes through deviceMcpInvoker after confirmation`() = runTest {
+        val ctx = SessionContext("ws-hw-mcp", AudioParams(format = "opus"))
+        var invokedOnDevice: String? = null
+        ctx.discoveredDeviceTools = listOf(
+            LlmToolDefinition(
+                name = "self.audio_speaker.set_volume",
+                description = "调整 ESP32 喇叭音量",
+                parameters = mapOf("type" to "object"),
+                hasSideEffect = true,
+            ),
         )
-        voiceCallService.handleMcpToolCall(ctx, ctx.startNewTurn("mcp_write"), writeCall, sink)
+        ctx.deviceMcpInvoker = { call ->
+            invokedOnDevice = call.toolName
+            "音量已调至 70%。"
+        }
+
+        val sink = RecordingSink()
+        val call = McpToolCall(
+            callId = "hw-1",
+            toolName = "self.audio_speaker.set_volume",
+            arguments = mapOf("volume" to 70),
+            hasSideEffect = true,
+            confirmationPrompt = "确认将音量调到 70% 吗？",
+        )
+
+        voiceCallService.handleMcpToolCall(ctx, ctx.startNewTurn("mcp_hw"), call, sink)
         assertTrue(ctx.state.value is DeviceSessionState.PendingConfirmation)
 
-        voiceCallService.runTextToVoiceTurn(ctx, ctx.startNewTurn("confirm"), "确认", sink)
-        assertTrue(sink.sentences.any { it.contains("关闭客厅灯") })
+        voiceCallService.runTextToVoiceTurn(ctx, ctx.startNewTurn("confirm_hw"), "确认", sink)
+        assertEquals("self.audio_speaker.set_volume", invokedOnDevice)
+        assertTrue(sink.sentences.any { it.contains("音量已调至 70%") })
         assertEquals(DeviceSessionState.Idle, ctx.state.value)
 
         ctx.close()

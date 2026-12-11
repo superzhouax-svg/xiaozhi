@@ -7,6 +7,8 @@ import com.xiaozhi.service.VoiceCallSink
 import com.xiaozhi.service.protocol.McpToolCall
 import com.xiaozhi.service.protocol.SessionContext
 import com.xiaozhi.service.protocol.TurnMetrics
+import com.xiaozhi.web.security.DeviceRateLimiter
+import com.xiaozhi.web.security.DeviceTokenService
 import kotlinx.coroutines.delay
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -34,9 +36,10 @@ class XiaozhiWebSocketHandlerTest {
     fun `handles Device-Id handshake, live config, streaming ASR listen turn, metrics, and clean close`() {
         val turnDoneLatch = CountDownLatch(1)
         val fakeVoiceCallService = object : VoiceCallService {
-            override suspend fun startStreamingAsr(
+            override fun beginStreamingAsr(
                 sessionContext: SessionContext,
                 onAutoSentenceEnd: ((String) -> Unit)?,
+                onListenTimeout: (() -> Unit)?,
             ) {}
 
             override suspend fun finishStreamingVoiceTurn(
@@ -118,13 +121,34 @@ class XiaozhiWebSocketHandlerTest {
     }
 
     @Test
+    fun `rejects unauthorized WebSocket connection when wsTokenSecret is configured`() {
+        val securedProps = XiaozhiProperties(
+            security = XiaozhiProperties.SecurityProperties(wsTokenSecret = "prod-ws-secret"),
+        )
+        val handler = XiaozhiWebSocketHandler(
+            objectMapper = objectMapper,
+            voiceCallService = mock(VoiceCallService::class.java),
+            properties = securedProps,
+            deviceTokenService = DeviceTokenService(securedProps),
+            rateLimiter = DeviceRateLimiter(securedProps),
+        )
+        val session = mock(WebSocketSession::class.java)
+        `when`(session.id).thenReturn("ws-unauth")
+        `when`(session.handshakeHeaders).thenReturn(HttpHeaders().apply { add("Device-Id", "AA:BB:CC:11:22:33") })
+
+        handler.afterConnectionEstablished(session)
+        assertEquals(0, handler.activeSessionCount())
+    }
+
+    @Test
     fun `abort cancels running turn coroutine immediately`() {
         val startedLatch = CountDownLatch(1)
         val cancelledLatch = CountDownLatch(1)
         val slowService = object : VoiceCallService {
-            override suspend fun startStreamingAsr(
+            override fun beginStreamingAsr(
                 sessionContext: SessionContext,
                 onAutoSentenceEnd: ((String) -> Unit)?,
+                onListenTimeout: (() -> Unit)?,
             ) {}
 
             override suspend fun finishStreamingVoiceTurn(
