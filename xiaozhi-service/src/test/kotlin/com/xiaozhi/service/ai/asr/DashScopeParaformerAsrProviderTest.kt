@@ -29,49 +29,57 @@ class DashScopeParaformerAsrProviderTest {
     }
 
     @Test
-    fun `parses DashScope task-started, result-generated, heartbeat, and task-finished events`() {
+    fun `parses DashScope task-started, result-generated, heartbeat, auto sentence_end, and task-finished events`() {
         val started = CompletableFuture<Unit>()
         val finished = CompletableFuture<String>()
         val finals = mutableListOf<String>()
         var partial = ""
+        var autoEndedSentence: String? = null
 
         provider.handleEvent(
-            """{"header":{"event":"task-started","task_id":"t1"}}""",
-            started,
-            finished,
-            finals,
-        ) { partial = it }
+            rawJson = """{"header":{"event":"task-started","task_id":"t1"}}""",
+            startedFuture = started,
+            finishedFuture = finished,
+            finalSentences = finals,
+            onPartial = { partial = it },
+        )
         assertTrue(started.isDone)
 
         provider.handleEvent(
-            """{"header":{"event":"result-generated"},"payload":{"output":{"sentence":{"text":"","heartbeat":true}}}}""",
-            started,
-            finished,
-            finals,
-        ) { partial = it }
+            rawJson = """{"header":{"event":"result-generated"},"payload":{"output":{"sentence":{"text":"","heartbeat":true}}}}""",
+            startedFuture = started,
+            finishedFuture = finished,
+            finalSentences = finals,
+            onPartial = { partial = it },
+        )
 
         provider.handleEvent(
-            """{"header":{"event":"result-generated"},"payload":{"output":{"sentence":{"text":"今天天气","sentence_end":false}}}}""",
-            started,
-            finished,
-            finals,
-        ) { partial = it }
+            rawJson = """{"header":{"event":"result-generated"},"payload":{"output":{"sentence":{"text":"今天天气","sentence_end":false}}}}""",
+            startedFuture = started,
+            finishedFuture = finished,
+            finalSentences = finals,
+            onPartial = { partial = it },
+        )
         assertEquals("今天天气", partial)
 
         provider.handleEvent(
-            """{"header":{"event":"result-generated"},"payload":{"output":{"sentence":{"text":"今天天气怎么样？","sentence_end":true}}}}""",
-            started,
-            finished,
-            finals,
-        ) { partial = it }
+            rawJson = """{"header":{"event":"result-generated"},"payload":{"output":{"sentence":{"text":"今天天气怎么样？","sentence_end":true}}}}""",
+            startedFuture = started,
+            finishedFuture = finished,
+            finalSentences = finals,
+            onPartial = { partial = it },
+            onSentenceEnd = { autoEndedSentence = it },
+        )
         assertEquals("", partial)
+        assertEquals("今天天气怎么样？", autoEndedSentence)
 
         provider.handleEvent(
-            """{"header":{"event":"task-finished"}}""",
-            started,
-            finished,
-            finals,
-        ) { partial = it }
+            rawJson = """{"header":{"event":"task-finished"}}""",
+            startedFuture = started,
+            finishedFuture = finished,
+            finalSentences = finals,
+            onPartial = { partial = it },
+        )
         assertEquals("今天天气怎么样？", finished.get())
     }
 
@@ -81,11 +89,12 @@ class DashScopeParaformerAsrProviderTest {
         val finished = CompletableFuture<String>()
 
         provider.handleEvent(
-            """{"header":{"event":"task-failed","error_code":"InvalidParameter","error_message":"bad format"}}""",
-            started,
-            finished,
-            mutableListOf(),
-        ) {}
+            rawJson = """{"header":{"event":"task-failed","error_code":"InvalidParameter","error_message":"bad format"}}""",
+            startedFuture = started,
+            finishedFuture = finished,
+            finalSentences = mutableListOf(),
+            onPartial = {},
+        )
 
         val ex = assertThrows(ExecutionException::class.java) { finished.get() }
         assertTrue(ex.cause is BusinessException)

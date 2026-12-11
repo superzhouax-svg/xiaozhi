@@ -14,19 +14,35 @@ interface VoiceCallSink {
     suspend fun onTtsSentenceStart(sentence: String)
     suspend fun onAudioFrame(frame: ByteArray)
     suspend fun onTtsStop(fullText: String, reason: String? = null)
+    suspend fun onMetrics(metrics: TurnMetrics) {}
     suspend fun onError(message: String)
 }
 
 /**
  * 业务逻辑层：基于 Kotlin Coroutines 的全链路非阻塞语音通话编排服务
- * 单轮对话在独立的 turnJob (SupervisorJob) 协程树中并行运行：
- * 1. LLM SSE 拉取 + 首句激进切分 -> 有界 sentenceChannel
- * 2. TTS 流式合成 + Concentus Opus 编码 -> 有界 audioChannel
- * 3. 60ms nanoTime 匀速发包器 -> 端侧 Binary 帧
  */
 interface VoiceCallService {
     /**
-     * 处理端侧上行音频帧（支持 Opus 裸帧自动解码或 PCM 直通）并启动 3 协程语音回复流水线
+     * 在 listen(start) 时立即打开实时流式 ASR 会话，边收音频边识别（压低 300~600ms 延迟）。
+     * 当 mode="auto" 时，检测到完整句子结束自动触发 onAutoSentenceEnd 回调。
+     */
+    suspend fun startStreamingAsr(
+        sessionContext: SessionContext,
+        onAutoSentenceEnd: ((String) -> Unit)? = null,
+    )
+
+    /**
+     * 结束流式 ASR 并立刻进入三协程语音回复流水线（优先使用流式 ASR 结果，未开启流式会话时自动兜底解码 uplinkFrames）
+     */
+    suspend fun finishStreamingVoiceTurn(
+        sessionContext: SessionContext,
+        turn: SessionContext.TurnHandle,
+        fallbackUplinkFrames: List<ByteArray>,
+        sink: VoiceCallSink,
+    ): TurnMetrics
+
+    /**
+     * 一次性音频帧入口（兼容单元测试或非流式上行场景）
      */
     suspend fun runVoiceTurn(
         sessionContext: SessionContext,
@@ -36,7 +52,7 @@ interface VoiceCallService {
     ): TurnMetrics
 
     /**
-     * 处理文本输入（或 ASR 文本）并启动 3 协程语音回复流水线
+     * 处理文本输入（或 ASR 识别文本），经大模型 SSE + 情绪解析 + MCP 工具闭环 + 单条 CosyVoice 双向流语音回复
      */
     suspend fun runTextToVoiceTurn(
         sessionContext: SessionContext,
@@ -46,9 +62,7 @@ interface VoiceCallService {
     ): TurnMetrics
 
     /**
-     * 触发 MCP 工具调用：
-     * - 有副作用操作进入 PENDING_CONFIRMATION 并播报确认提示语
-     * - 无副作用查询先向 TTS 注入防冷场垫话（如“正在查询，请稍等。”），异步执行后播报结果
+     * 触发 MCP 工具调用（无副作用注入防冷场垫话，有副作用进入 PENDING_CONFIRMATION 二次确认）
      */
     suspend fun handleMcpToolCall(
         sessionContext: SessionContext,

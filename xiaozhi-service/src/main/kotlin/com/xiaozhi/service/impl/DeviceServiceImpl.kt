@@ -8,7 +8,9 @@ import com.xiaozhi.dao.entity.DeviceEntity
 import com.xiaozhi.dao.mapper.AgentMapper
 import com.xiaozhi.dao.mapper.DeviceMapper
 import com.xiaozhi.service.DeviceService
+import com.xiaozhi.service.activation.ActivationCodeStore
 import com.xiaozhi.service.converter.toVO
+import com.xiaozhi.service.model.dto.ActivateDeviceRequest
 import com.xiaozhi.service.model.dto.CreateDeviceRequest
 import com.xiaozhi.service.model.dto.DeviceHeartbeatRequest
 import com.xiaozhi.service.model.dto.UpdateDeviceRequest
@@ -21,6 +23,7 @@ import java.time.Instant
 class DeviceServiceImpl(
     private val deviceMapper: DeviceMapper,
     private val agentMapper: AgentMapper,
+    private val activationCodeStore: ActivationCodeStore = ActivationCodeStore(),
 ) : DeviceService {
 
     @Transactional
@@ -44,6 +47,22 @@ class DeviceServiceImpl(
         )
         deviceMapper.insert(entity)
         return entity.toVO()
+    }
+
+    @Transactional
+    override fun activateDevice(request: ActivateDeviceRequest): DeviceVO {
+        val ticket = activationCodeStore.consume(request.activationCode)
+            ?: throw BusinessException(ErrorCode.INVALID_ACTIVATION_CODE)
+
+        return registerDevice(
+            CreateDeviceRequest(
+                deviceName = request.deviceName,
+                macAddress = ticket.macAddress,
+                boardType = ticket.boardType,
+                firmwareVersion = ticket.firmwareVersion,
+                agentId = request.agentId,
+            ),
+        )
     }
 
     @Transactional(readOnly = true)

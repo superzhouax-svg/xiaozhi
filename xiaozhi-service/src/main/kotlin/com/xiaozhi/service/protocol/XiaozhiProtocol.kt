@@ -66,6 +66,21 @@ data class TtsFrame(
 )
 
 @JsonInclude(JsonInclude.Include.NON_NULL)
+data class TurnMetricsFrame(
+    val type: String = "metrics",
+    @JsonProperty("turn_id")
+    val turnId: String,
+    @JsonProperty("asr_ms")
+    val asrMs: Long? = null,
+    @JsonProperty("llm_ttft_ms")
+    val llmTtftMs: Long? = null,
+    @JsonProperty("tts_encode_ms")
+    val ttsEncodeMs: Long? = null,
+    @JsonProperty("ttfa_ms")
+    val ttfaMs: Long? = null,
+)
+
+@JsonInclude(JsonInclude.Include.NON_NULL)
 data class McpToolCall(
     val callId: String,
     val toolName: String,

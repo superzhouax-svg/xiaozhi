@@ -24,6 +24,7 @@ enum class ErrorCode(
     DEVICE_NOT_FOUND(20001, HttpStatus.NOT_FOUND, "设备不存在"),
     DEVICE_ALREADY_EXISTS(20002, HttpStatus.CONFLICT, "设备已注册"),
     DEVICE_DISABLED(20003, HttpStatus.FORBIDDEN, "设备已被禁用"),
+    INVALID_ACTIVATION_CODE(20004, HttpStatus.BAD_REQUEST, "设备激活码无效或已过期"),
 
     // 智能体相关 (30xxx)
     AGENT_NOT_FOUND(30001, HttpStatus.NOT_FOUND, "智能体角色不存在"),

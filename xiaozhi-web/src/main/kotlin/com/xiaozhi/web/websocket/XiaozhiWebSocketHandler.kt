@@ -14,6 +14,8 @@ import com.xiaozhi.service.protocol.McpToolCall
 import com.xiaozhi.service.protocol.SessionContext
 import com.xiaozhi.service.protocol.SttFrame
 import com.xiaozhi.service.protocol.TtsFrame
+import com.xiaozhi.service.protocol.TurnMetrics
+import com.xiaozhi.service.protocol.TurnMetricsFrame
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -32,7 +34,8 @@ import java.util.concurrent.ConcurrentHashMap
 /**
  * 表现层 / 实时语音接入层：
  * - 严格对齐 xiaozhi-esp32 端云 WebSocket 协议（Text 帧仅传 JSON 信令，Binary 帧仅传裸 Opus 或协商 PCM）
- * - 基于 SessionContext + 显式 DeviceSessionState 状态机 + turnJob 协程树，支持 100ms 级打断清理
+ * - listen(start) 立即建连流式 ASR（边说边识别），支持 manual 对讲与 auto 自动判停模式
+ * - 支持动态音色/人设配置、100ms 级打断清理与每轮 t0~t3 延迟指标下发
  */
 @Component
 class XiaozhiWebSocketHandler(
@@ -53,7 +56,6 @@ class XiaozhiWebSocketHandler(
         )
         val ctx = SessionContext(wsSessionId = session.id, initialAudioParams = defaultAudio)
 
-        // 自动读取 xiaozhi-esp32 官方固件握手请求头 Device-Id
         session.handshakeHeaders.getFirst("Device-Id")
             ?.takeIf { it.isNotBlank() }
             ?.let { ctx.macAddress = it.trim().uppercase() }
@@ -79,6 +81,7 @@ class XiaozhiWebSocketHandler(
 
         when (node.path("type").asText()) {
             "hello" -> handleHello(session, ctx, node)
+            "config" -> handleConfigUpdate(session, ctx, node)
             "listen" -> handleListen(session, ctx, node)
             "text" -> handleTextTurn(session, ctx, node)
             "mcp" -> handleMcp(session, ctx, node)
@@ -101,7 +104,12 @@ class XiaozhiWebSocketHandler(
         val payload = message.payload
         val bytes = ByteArray(payload.remaining())
         payload.get(bytes)
-        ctx.appendUplinkAudioFrame(bytes)
+
+        val accepted = ctx.appendUplinkAudioFrame(bytes)
+        if (accepted) {
+            // 若流式 ASR 已建连，边收帧边推入 Paraformer，压低 t1 - t0
+            ctx.currentStreamingAsr()?.enqueueFrame(bytes)
+        }
     }
 
     override fun afterConnectionClosed(session: WebSocketSession, status: CloseStatus) {
@@ -115,6 +123,8 @@ class XiaozhiWebSocketHandler(
         node.path("mac_address").asText("").takeIf { it.isNotBlank() }?.let { ctx.macAddress = it.trim().uppercase() }
         node.path("device_id").asText("").takeIf { it.isNotBlank() }?.let { ctx.macAddress = it.trim().uppercase() }
         node.path("session_key").asText("").takeIf { it.isNotBlank() }?.let { ctx.chatSessionKey = it.trim() }
+        node.path("voice").asText("").takeIf { it.isNotBlank() }?.let { ctx.voiceOverride = it.trim() }
+        node.path("system_prompt").asText("").takeIf { it.isNotBlank() }?.let { ctx.systemPromptOverride = it.trim() }
 
         val ap = node.path("audio_params")
         val format = ap.path("format").asText("").ifBlank { ctx.audioParams.format }
@@ -144,22 +154,59 @@ class XiaozhiWebSocketHandler(
         sendFrameAsync(session, ctx, response)
     }
 
+    private fun handleConfigUpdate(session: WebSocketSession, ctx: SessionContext, node: JsonNode) {
+        node.path("voice").asText("").takeIf { it.isNotBlank() }?.let { ctx.voiceOverride = it.trim() }
+        node.path("system_prompt").asText("").let { prompt ->
+            ctx.systemPromptOverride = prompt.trim().takeIf { it.isNotBlank() }
+        }
+        sendFrameAsync(
+            session,
+            ctx,
+            mapOf(
+                "type" to "config",
+                "status" to "updated",
+                "voice" to (ctx.voiceOverride ?: properties.ai.tts.defaultVoice),
+            ),
+        )
+    }
+
     private fun handleListen(session: WebSocketSession, ctx: SessionContext, node: JsonNode) {
         val state = node.path("state").asText()
         val mode = node.path("mode").asText("manual")
 
         when (state) {
             "start" -> {
-                // 100ms 级打断清理：新一轮收音立刻取消上一轮 turnJob 与有界 Channel
+                ctx.cancelStreamingAsr()
                 ctx.cancelCurrentTurn("barge_in_listen_start")
                 ctx.resetUplinkAudio()
                 ctx.transitionTo(DeviceSessionState.Listening(mode = mode))
                 sendFrameAsync(session, ctx, mapOf("type" to "listen", "state" to "started", "mode" to mode))
+
+                // 立即异步打开流式 ASR 会话，实现边说边识别
+                ctx.sessionScope.launch {
+                    try {
+                        val autoCallback: ((String) -> Unit)? = if (mode == "auto") {
+                            { recognizedSentence ->
+                                if (ctx.state.value is DeviceSessionState.Listening) {
+                                    ctx.cancelStreamingAsr()
+                                    ctx.resetUplinkAudio()
+                                    launchAutoRecognizedTurn(session, ctx, recognizedSentence)
+                                }
+                            }
+                        } else {
+                            null
+                        }
+                        voiceCallService.startStreamingAsr(ctx, autoCallback)
+                    } catch (ex: Exception) {
+                        log.warn("Failed to open streaming ASR for wsSessionId={}: {}", session.id, ex.message)
+                    }
+                }
             }
 
             "stop" -> {
-                val uplinkFrames = ctx.drainUplinkAudioFrames()
-                if (uplinkFrames.isEmpty()) {
+                val fallbackFrames = ctx.drainUplinkAudioFrames()
+                val hasStreamingAsr = ctx.currentStreamingAsr() != null
+                if (!hasStreamingAsr && fallbackFrames.isEmpty()) {
                     ctx.transitionTo(DeviceSessionState.Idle)
                     sendFrameAsync(session, ctx, mapOf("type" to "listen", "state" to "empty"))
                     return
@@ -168,7 +215,7 @@ class XiaozhiWebSocketHandler(
                 val sink = createSink(session, ctx)
                 turn.turnScope.launch {
                     try {
-                        voiceCallService.runVoiceTurn(ctx, turn, uplinkFrames, sink)
+                        voiceCallService.finishStreamingVoiceTurn(ctx, turn, fallbackFrames, sink)
                     } catch (_: CancellationException) {
                         log.debug("Voice turn {} cancelled cleanly", turn.turnId)
                     } catch (ex: Exception) {
@@ -181,7 +228,6 @@ class XiaozhiWebSocketHandler(
             }
 
             "detect" -> {
-                // 官方唤醒词检测事件：支持文本唤醒后直接播报应答
                 val wakeWord = node.path("text").asText("").trim()
                 if (wakeWord.isNotEmpty()) {
                     launchTextTurn(session, ctx, wakeWord)
@@ -189,6 +235,25 @@ class XiaozhiWebSocketHandler(
             }
 
             else -> sendFrameAsync(session, ctx, mapOf("type" to "error", "message" to "listen.state 仅支持 start/stop/detect"))
+        }
+    }
+
+    private fun launchAutoRecognizedTurn(session: WebSocketSession, ctx: SessionContext, text: String) {
+        val turn = ctx.startNewTurn("auto_vad_sentence")
+        turn.metrics.markT1AsrDone()
+        val sink = createSink(session, ctx)
+        turn.turnScope.launch {
+            try {
+                sink.onStt(text)
+                voiceCallService.runTextToVoiceTurn(ctx, turn, text, sink)
+            } catch (_: CancellationException) {
+                log.debug("Auto turn {} cancelled cleanly", turn.turnId)
+            } catch (ex: Exception) {
+                log.warn("Auto turn {} failed: {}", turn.turnId, ex.message)
+                sink.onError(ex.message ?: "自动语音通话处理失败")
+                sink.onTtsStop("", "error")
+                ctx.transitionTo(DeviceSessionState.Idle)
+            }
         }
     }
 
@@ -234,6 +299,7 @@ class XiaozhiWebSocketHandler(
 
     private fun handleAbort(session: WebSocketSession, ctx: SessionContext, node: JsonNode) {
         val reason = node.path("reason").asText("user_abort")
+        ctx.cancelStreamingAsr()
         val cancelledTurnId = ctx.cancelCurrentTurn(reason)
         ctx.resetUplinkAudio()
         ctx.transitionTo(DeviceSessionState.Aborted(cancelledTurnId, reason))
@@ -263,7 +329,15 @@ class XiaozhiWebSocketHandler(
             override suspend fun onStt(text: String) = sendJsonSuspend(session, ctx, SttFrame(text = text))
 
             override suspend fun onLlmDelta(delta: String, emotion: String?) =
-                sendJsonSuspend(session, ctx, LlmFrame(delta = delta, text = delta, emotion = emotion))
+                sendJsonSuspend(
+                    session,
+                    ctx,
+                    LlmFrame(
+                        delta = delta.takeIf { it.isNotEmpty() },
+                        text = delta.takeIf { it.isNotEmpty() },
+                        emotion = emotion,
+                    ),
+                )
 
             override suspend fun onTtsStart(voice: String, format: String, sampleRate: Int) =
                 sendJsonSuspend(
@@ -279,6 +353,19 @@ class XiaozhiWebSocketHandler(
 
             override suspend fun onTtsStop(fullText: String, reason: String?) =
                 sendJsonSuspend(session, ctx, TtsFrame(state = "stop", text = fullText.ifBlank { null }, reason = reason))
+
+            override suspend fun onMetrics(metrics: TurnMetrics) =
+                sendJsonSuspend(
+                    session,
+                    ctx,
+                    TurnMetricsFrame(
+                        turnId = metrics.turnId,
+                        asrMs = metrics.asrMs(),
+                        llmTtftMs = metrics.llmTtftMs(),
+                        ttsEncodeMs = metrics.ttsFirstFrameMs(),
+                        ttfaMs = metrics.totalTtfaMs(),
+                    ),
+                )
 
             override suspend fun onError(message: String) =
                 sendJsonSuspend(session, ctx, mapOf("type" to "error", "message" to message))

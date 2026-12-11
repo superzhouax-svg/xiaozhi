@@ -6,6 +6,8 @@ import com.xiaozhi.common.exception.BusinessException
 import com.xiaozhi.common.exception.ErrorCode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.future.await
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
 import org.slf4j.LoggerFactory
 import org.springframework.context.annotation.Primary
@@ -17,10 +19,12 @@ import java.nio.ByteBuffer
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionStage
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * 阿里云百炼（DashScope）Paraformer 实时语音识别全非阻塞协程客户端
- * 复用全局单例 HttpClient 连接池，使用 suspend/await 实现零线程阻塞，支持协程取消瞬间清理。
+ * 支持“边说边识别”流式会话：listen(start) 立即建连，实时推送 PCM 音频分片，listen(stop) 仅发 finish-task。
  */
 @Primary
 @Service
@@ -45,19 +49,39 @@ class DashScopeParaformerAsrProvider(
     ): String {
         if (audioBytes.isEmpty()) return ""
 
+        val session = openStreamingSession(sampleRate = sampleRate, language = language)
+        return try {
+            var offset = 0
+            while (offset < audioBytes.size) {
+                val len = minOf(AUDIO_CHUNK_BYTES, audioBytes.size - offset)
+                session.sendPcmChunk(audioBytes.copyOfRange(offset, offset + len))
+                offset += len
+            }
+            session.finishAndAwaitTranscript()
+        } catch (ex: CancellationException) {
+            session.cancel()
+            throw ex
+        }
+    }
+
+    override suspend fun openStreamingSession(
+        sampleRate: Int,
+        language: String,
+        onAutoSentenceEnd: ((String) -> Unit)?,
+    ): StreamingAsrSession {
         val apiKey = properties.ai.dashscope.apiKey
         if (apiKey.isBlank()) {
-            log.debug("DASHSCOPE_API_KEY is blank; falling back to StubAsrProvider")
-            return stubAsrProvider.transcribe(audioBytes, format, sampleRate, language)
+            log.debug("DASHSCOPE_API_KEY is blank; falling back to StubAsrProvider streaming session")
+            return stubAsrProvider.openStreamingSession(sampleRate, language, onAutoSentenceEnd)
         }
 
         val taskId = UUID.randomUUID().toString()
         val timeoutMillis = properties.ai.dashscope.timeoutSeconds * 1000L
         val startedFuture = CompletableFuture<Unit>()
         val finishedFuture = CompletableFuture<String>()
-
         val finalSentences = mutableListOf<String>()
-        var latestPartial = ""
+        val autoNotified = AtomicBoolean(false)
+        val latestPartial = AtomicReference("")
         val textBuffer = StringBuilder()
 
         val listener = object : WebSocket.Listener {
@@ -66,9 +90,18 @@ class DashScopeParaformerAsrProvider(
                 if (last) {
                     val raw = textBuffer.toString()
                     textBuffer.setLength(0)
-                    handleEvent(raw, startedFuture, finishedFuture, finalSentences) { partial ->
-                        latestPartial = partial
-                    }
+                    handleEvent(
+                        rawJson = raw,
+                        startedFuture = startedFuture,
+                        finishedFuture = finishedFuture,
+                        finalSentences = finalSentences,
+                        onPartial = { partial -> latestPartial.set(partial) },
+                        onSentenceEnd = { sentence ->
+                            if (onAutoSentenceEnd != null && autoNotified.compareAndSet(false, true)) {
+                                onAutoSentenceEnd(sentence)
+                            }
+                        },
+                    )
                 }
                 webSocket.request(1)
                 return CompletableFuture.completedFuture(null)
@@ -82,21 +115,19 @@ class DashScopeParaformerAsrProvider(
 
             override fun onClose(webSocket: WebSocket, statusCode: Int, reason: String): CompletionStage<*> {
                 if (!finishedFuture.isDone) {
-                    finishedFuture.complete(buildTranscript(finalSentences, latestPartial))
+                    finishedFuture.complete(buildTranscript(finalSentences, latestPartial.get()))
                 }
                 return CompletableFuture.completedFuture(null)
             }
         }
 
-        var ws: WebSocket? = null
-        return try {
+        val ws = try {
             withTimeout(timeoutMillis) {
-                ws = dashScopeHttpClient.newWebSocketBuilder()
+                val socket = dashScopeHttpClient.newWebSocketBuilder()
                     .header("Authorization", "Bearer $apiKey")
                     .buildAsync(URI.create(properties.ai.dashscope.wsInferenceUrl), listener)
                     .await()
 
-                val activeWs = requireNotNull(ws)
                 val runTaskPayload = mapOf(
                     "header" to mapOf(
                         "action" to "run-task",
@@ -109,45 +140,79 @@ class DashScopeParaformerAsrProvider(
                         "function" to "recognition",
                         "model" to properties.ai.asr.defaultModel,
                         "parameters" to mapOf(
-                            "format" to format.lowercase(),
+                            "format" to "pcm",
                             "sample_rate" to sampleRate,
                             "language_hints" to listOf(language, "en").distinct(),
                         ),
                         "input" to emptyMap<String, Any>(),
                     ),
                 )
-                activeWs.sendText(objectMapper.writeValueAsString(runTaskPayload), true).await()
+                socket.sendText(objectMapper.writeValueAsString(runTaskPayload), true).await()
                 startedFuture.await()
-
-                var offset = 0
-                while (offset < audioBytes.size) {
-                    val len = minOf(AUDIO_CHUNK_BYTES, audioBytes.size - offset)
-                    activeWs.sendBinary(ByteBuffer.wrap(audioBytes, offset, len), true).await()
-                    offset += len
-                }
-
-                val finishTaskPayload = mapOf(
-                    "header" to mapOf(
-                        "action" to "finish-task",
-                        "task_id" to taskId,
-                        "streaming" to "duplex",
-                    ),
-                    "payload" to mapOf("input" to emptyMap<String, Any>()),
-                )
-                activeWs.sendText(objectMapper.writeValueAsString(finishTaskPayload), true).await()
-
-                val result = finishedFuture.await()
-                result.ifBlank { buildTranscript(finalSentences, latestPartial) }
+                socket
             }
         } catch (ex: CancellationException) {
-            ws?.abort()
             throw ex
         } catch (ex: BusinessException) {
             throw ex
         } catch (ex: Exception) {
-            throw BusinessException(ErrorCode.AI_PROVIDER_ERROR, "阿里云百炼 ASR 语音识别失败", ex)
-        } finally {
-            runCatching { ws?.sendClose(WebSocket.NORMAL_CLOSURE, "done") }
+            throw BusinessException(ErrorCode.AI_PROVIDER_ERROR, "连接阿里云百炼流式 ASR 服务失败", ex)
+        }
+
+        return object : StreamingAsrSession {
+            private val sendMutex = Mutex()
+            private val closed = AtomicBoolean(false)
+
+            override suspend fun sendPcmChunk(pcmBytes: ByteArray) {
+                if (pcmBytes.isEmpty() || closed.get()) return
+                sendMutex.withLock {
+                    if (closed.get()) return@withLock
+                    var offset = 0
+                    while (offset < pcmBytes.size) {
+                        val len = minOf(AUDIO_CHUNK_BYTES, pcmBytes.size - offset)
+                        ws.sendBinary(ByteBuffer.wrap(pcmBytes, offset, len), true).await()
+                        offset += len
+                    }
+                }
+            }
+
+            override suspend fun finishAndAwaitTranscript(): String {
+                if (!closed.compareAndSet(false, true)) {
+                    return buildTranscript(finalSentences, latestPartial.get())
+                }
+                return try {
+                    withTimeout(timeoutMillis) {
+                        sendMutex.withLock {
+                            val finishTaskPayload = mapOf(
+                                "header" to mapOf(
+                                    "action" to "finish-task",
+                                    "task_id" to taskId,
+                                    "streaming" to "duplex",
+                                ),
+                                "payload" to mapOf("input" to emptyMap<String, Any>()),
+                            )
+                            ws.sendText(objectMapper.writeValueAsString(finishTaskPayload), true).await()
+                        }
+                        val result = finishedFuture.await()
+                        result.ifBlank { buildTranscript(finalSentences, latestPartial.get()) }
+                    }
+                } catch (ex: CancellationException) {
+                    ws.abort()
+                    throw ex
+                } catch (ex: BusinessException) {
+                    throw ex
+                } catch (ex: Exception) {
+                    throw BusinessException(ErrorCode.AI_PROVIDER_ERROR, "阿里云百炼 ASR 语音识别失败", ex)
+                } finally {
+                    runCatching { ws.sendClose(WebSocket.NORMAL_CLOSURE, "done") }
+                }
+            }
+
+            override fun cancel() {
+                if (closed.compareAndSet(false, true)) {
+                    runCatching { ws.abort() }
+                }
+            }
         }
     }
 
@@ -157,6 +222,7 @@ class DashScopeParaformerAsrProvider(
         finishedFuture: CompletableFuture<String>,
         finalSentences: MutableList<String>,
         onPartial: (String) -> Unit,
+        onSentenceEnd: ((String) -> Unit)? = null,
     ) {
         val root = try {
             objectMapper.readTree(rawJson)
@@ -175,15 +241,19 @@ class DashScopeParaformerAsrProvider(
                 val text = sentence.path("text").asText("").trim()
                 if (text.isNotEmpty()) {
                     if (sentence.path("sentence_end").asBoolean(false)) {
-                        finalSentences.add(text)
+                        synchronized(finalSentences) { finalSentences.add(text) }
                         onPartial("")
+                        onSentenceEnd?.invoke(text)
                     } else {
                         onPartial(text)
                     }
                 }
             }
 
-            "task-finished" -> finishedFuture.complete(finalSentences.joinToString(separator = ""))
+            "task-finished" -> {
+                val transcript = synchronized(finalSentences) { finalSentences.joinToString(separator = "") }
+                finishedFuture.complete(transcript)
+            }
 
             "task-failed" -> {
                 val code = header.path("error_code").asText("UNKNOWN")
@@ -197,7 +267,7 @@ class DashScopeParaformerAsrProvider(
 
     private fun buildTranscript(finalSentences: List<String>, latestPartial: String): String =
         buildString {
-            finalSentences.forEach { append(it) }
+            synchronized(finalSentences) { finalSentences.forEach { append(it) } }
             if (latestPartial.isNotBlank()) append(latestPartial)
         }.trim()
 }

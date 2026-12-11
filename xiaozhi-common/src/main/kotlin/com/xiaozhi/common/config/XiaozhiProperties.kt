@@ -44,7 +44,7 @@ data class XiaozhiProperties(
             val provider: String = "dashscope",
             val baseUrl: String = "https://dashscope.aliyuncs.com/compatible-mode/v1",
             val apiKey: String = "",
-            val defaultModel: String = "qwen-turbo",
+            val defaultModel: String = "qwen-flash",
             val temperature: Double = 0.7,
             val timeoutSeconds: Long = 60,
         )

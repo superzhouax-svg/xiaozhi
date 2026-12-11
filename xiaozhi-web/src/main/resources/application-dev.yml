@@ -4,8 +4,9 @@ spring:
     username: ${DB_USERNAME:root}
     password: ${DB_PASSWORD:}
     hikari:
-      # 允许本地开发在 MySQL 尚未就绪时也能先启动服务，打开 /simulator.html 调试语音通话
+      # 允许本地开发在 MySQL 尚未就绪时也能先启动服务，快速降级并在 /simulator.html 调试语音通话
       initialization-fail-timeout: -1
+      connection-timeout: 500
 
 logging:
   level:

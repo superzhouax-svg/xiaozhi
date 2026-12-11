@@ -56,7 +56,7 @@ xiaozhi:
       provider: dashscope
       base-url: ${XIAOZHI_LLM_BASE_URL:https://dashscope.aliyuncs.com/compatible-mode/v1}
       api-key: ${XIAOZHI_LLM_API_KEY:}
-      default-model: ${XIAOZHI_LLM_MODEL:qwen-turbo}
+      default-model: ${XIAOZHI_LLM_MODEL:qwen-flash}
       temperature: 0.7
       timeout-seconds: 60
     tts:

@@ -5,12 +5,15 @@ import com.xiaozhi.common.config.XiaozhiProperties
 import com.xiaozhi.common.exception.BusinessException
 import com.xiaozhi.common.exception.ErrorCode
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ProducerScope
+import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.future.await
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import org.slf4j.LoggerFactory
 import org.springframework.context.annotation.Primary
@@ -26,8 +29,9 @@ import java.util.concurrent.CompletionStage
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * 阿里云百炼（DashScope）CosyVoice 全非阻塞协程流式语音合成客户端
- * 复用全局单例 HttpClient 连接池；协程取消（abort / 新唤醒）时立即 abort 上游连接，实现 100ms 级打断清理。
+ * 阿里云百炼（DashScope）CosyVoice 全非阻塞协程双向流语音合成客户端：
+ * - 单轮对话仅握手 1 条 WebSocket（run-task 一次 -> 连续 continue-task 发送每句 -> finish-task 一次）
+ * - 消除句间重复建连延迟与断音，协程取消（abort / 新唤醒）时立即 abort 上游连接
  */
 @Primary
 @Service
@@ -49,10 +53,24 @@ class DashScopeCosyVoiceTtsProvider(
         val cleaned = text.trim()
         if (cleaned.isEmpty()) return emptyFlow()
 
+        val singleChannel = Channel<String>(capacity = 1).apply {
+            trySend(cleaned)
+            close()
+        }
+        return synthesizeSentencesFlow(singleChannel, voice, format, sampleRate)
+    }
+
+    override fun synthesizeSentencesFlow(
+        sentences: ReceiveChannel<String>,
+        voice: String,
+        format: String,
+        sampleRate: Int,
+        onSentenceDispatched: suspend (String) -> Unit,
+    ): Flow<ByteArray> {
         val apiKey = properties.ai.dashscope.apiKey
         if (apiKey.isBlank()) {
             log.debug("DASHSCOPE_API_KEY is blank; falling back to StubTtsProvider")
-            return stubTtsProvider.synthesizeFlow(cleaned, voice, format, sampleRate)
+            return stubTtsProvider.synthesizeSentencesFlow(sentences, voice, format, sampleRate, onSentenceDispatched)
         }
 
         return callbackFlow {
@@ -80,17 +98,13 @@ class DashScopeCosyVoiceTtsProvider(
                     val bytes = ByteArray(data.remaining())
                     data.get(bytes)
                     if (last && binaryBuffer.size() == 0) {
-                        if (bytes.isNotEmpty()) {
-                            trySend(bytes)
-                        }
+                        if (bytes.isNotEmpty()) trySend(bytes)
                     } else {
                         binaryBuffer.write(bytes)
                         if (last) {
                             val combined = binaryBuffer.toByteArray()
                             binaryBuffer.reset()
-                            if (combined.isNotEmpty()) {
-                                trySend(combined)
-                            }
+                            if (combined.isNotEmpty()) trySend(combined)
                         }
                     }
                     webSocket.request(1)
@@ -109,14 +123,10 @@ class DashScopeCosyVoiceTtsProvider(
                 }
             }
 
-            try {
-                withTimeout(timeoutMillis) {
-                    val ws = dashScopeHttpClient.newWebSocketBuilder()
-                        .header("Authorization", "Bearer $apiKey")
-                        .buildAsync(URI.create(properties.ai.dashscope.wsInferenceUrl), listener)
-                        .await()
-                    wsRef.set(ws)
-
+            // 在独立子协程驱动单条双向流，避免阻塞 callbackFlow 回调线程
+            val senderJob = launch {
+                try {
+                    var ws: WebSocket? = null
                     val effectiveVoice = voice.ifBlank { ttsConfig.defaultVoice }
                     val effectiveFormat = format.lowercase().ifBlank { "pcm" }
                     val commonParams = mapOf(
@@ -129,40 +139,65 @@ class DashScopeCosyVoiceTtsProvider(
                         "pitch" to ttsConfig.pitch,
                     )
 
-                    val runTask = mapOf(
-                        "header" to mapOf(
-                            "action" to "run-task",
-                            "task_id" to taskId,
-                            "streaming" to "duplex",
-                        ),
-                        "payload" to mapOf(
-                            "task_group" to "audio",
-                            "task" to "tts",
-                            "function" to "SpeechSynthesizer",
-                            "model" to ttsConfig.model,
-                            "input" to emptyMap<String, Any>(),
-                            "parameters" to commonParams,
-                        ),
-                    )
-                    ws.sendText(objectMapper.writeValueAsString(runTask), true).await()
-                    startedFuture.await()
+                    var dispatchedAny = false
+                    for (rawSentence in sentences) {
+                        val sentence = rawSentence.trim()
+                        if (sentence.isEmpty()) continue
 
-                    val continueTask = mapOf(
-                        "header" to mapOf(
-                            "action" to "continue-task",
-                            "task_id" to taskId,
-                            "streaming" to "duplex",
-                        ),
-                        "payload" to mapOf(
-                            "task_group" to "audio",
-                            "task" to "tts",
-                            "function" to "SpeechSynthesizer",
-                            "model" to ttsConfig.model,
-                            "input" to mapOf("text" to cleaned),
-                            "parameters" to commonParams,
-                        ),
-                    )
-                    ws.sendText(objectMapper.writeValueAsString(continueTask), true).await()
+                        // 延迟到首句到达时建连，避免空文本浪费连接
+                        if (ws == null) {
+                            ws = withTimeout(timeoutMillis) {
+                                val socket = dashScopeHttpClient.newWebSocketBuilder()
+                                    .header("Authorization", "Bearer $apiKey")
+                                    .buildAsync(URI.create(properties.ai.dashscope.wsInferenceUrl), listener)
+                                    .await()
+                                wsRef.set(socket)
+
+                                val runTask = mapOf(
+                                    "header" to mapOf(
+                                        "action" to "run-task",
+                                        "task_id" to taskId,
+                                        "streaming" to "duplex",
+                                    ),
+                                    "payload" to mapOf(
+                                        "task_group" to "audio",
+                                        "task" to "tts",
+                                        "function" to "SpeechSynthesizer",
+                                        "model" to ttsConfig.model,
+                                        "input" to emptyMap<String, Any>(),
+                                        "parameters" to commonParams,
+                                    ),
+                                )
+                                socket.sendText(objectMapper.writeValueAsString(runTask), true).await()
+                                startedFuture.await()
+                                socket
+                            }
+                        }
+
+                        onSentenceDispatched(sentence)
+                        val continueTask = mapOf(
+                            "header" to mapOf(
+                                "action" to "continue-task",
+                                "task_id" to taskId,
+                                "streaming" to "duplex",
+                            ),
+                            "payload" to mapOf(
+                                "task_group" to "audio",
+                                "task" to "tts",
+                                "function" to "SpeechSynthesizer",
+                                "model" to ttsConfig.model,
+                                "input" to mapOf("text" to sentence),
+                                "parameters" to commonParams,
+                            ),
+                        )
+                        ws.sendText(objectMapper.writeValueAsString(continueTask), true).await()
+                        dispatchedAny = true
+                    }
+
+                    if (!dispatchedAny || ws == null) {
+                        close()
+                        return@launch
+                    }
 
                     val finishTask = mapOf(
                         "header" to mapOf(
@@ -173,16 +208,17 @@ class DashScopeCosyVoiceTtsProvider(
                         "payload" to mapOf("input" to emptyMap<String, Any>()),
                     )
                     ws.sendText(objectMapper.writeValueAsString(finishTask), true).await()
+                } catch (ex: CancellationException) {
+                    wsRef.getAndSet(null)?.abort()
+                    throw ex
+                } catch (ex: Exception) {
+                    wsRef.getAndSet(null)?.abort()
+                    close(BusinessException(ErrorCode.AI_PROVIDER_ERROR, "阿里云百炼 CosyVoice 双向流合成失败", ex))
                 }
-            } catch (ex: CancellationException) {
-                wsRef.getAndSet(null)?.abort()
-                throw ex
-            } catch (ex: Exception) {
-                wsRef.getAndSet(null)?.abort()
-                close(BusinessException(ErrorCode.AI_PROVIDER_ERROR, "阿里云百炼 CosyVoice 合成失败", ex))
             }
 
             awaitClose {
+                senderJob.cancel()
                 wsRef.getAndSet(null)?.abort()
             }
         }

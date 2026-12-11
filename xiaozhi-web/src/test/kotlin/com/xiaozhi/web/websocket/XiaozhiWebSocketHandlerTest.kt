@@ -31,9 +31,21 @@ class XiaozhiWebSocketHandlerTest {
     private val properties = XiaozhiProperties()
 
     @Test
-    fun `handles official Device-Id handshake, Opus voice turn, and clean session close`() {
+    fun `handles Device-Id handshake, live config, streaming ASR listen turn, metrics, and clean close`() {
         val turnDoneLatch = CountDownLatch(1)
         val fakeVoiceCallService = object : VoiceCallService {
+            override suspend fun startStreamingAsr(
+                sessionContext: SessionContext,
+                onAutoSentenceEnd: ((String) -> Unit)?,
+            ) {}
+
+            override suspend fun finishStreamingVoiceTurn(
+                sessionContext: SessionContext,
+                turn: SessionContext.TurnHandle,
+                fallbackUplinkFrames: List<ByteArray>,
+                sink: VoiceCallSink,
+            ): TurnMetrics = runVoiceTurn(sessionContext, turn, fallbackUplinkFrames, sink)
+
             override suspend fun runVoiceTurn(
                 sessionContext: SessionContext,
                 turn: SessionContext.TurnHandle,
@@ -41,11 +53,12 @@ class XiaozhiWebSocketHandlerTest {
                 sink: VoiceCallSink,
             ): TurnMetrics {
                 sink.onStt("你好小智")
-                sink.onTtsStart("longxiaochun_v2", "opus", 16000)
-                sink.onLlmDelta("你好呀！")
+                sink.onTtsStart("longwan_v2", "opus", 16000)
+                sink.onLlmDelta("你好呀！", "happy")
                 sink.onTtsSentenceStart("你好呀！")
                 sink.onAudioFrame(byteArrayOf(10, 20, 30))
                 sink.onTtsStop("你好呀！")
+                sink.onMetrics(turn.metrics)
                 turnDoneLatch.countDown()
                 return turn.metrics
             }
@@ -79,6 +92,7 @@ class XiaozhiWebSocketHandlerTest {
             session,
             TextMessage("""{"type":"hello","version":1,"audio_params":{"format":"opus","sample_rate":16000,"channels":1,"frame_duration":60}}"""),
         )
+        handler.handleMessage(session, TextMessage("""{"type":"config","voice":"longwan_v2"}"""))
         handler.handleMessage(session, TextMessage("""{"type":"listen","state":"start","mode":"manual"}"""))
         handler.handleMessage(session, BinaryMessage(byteArrayOf(1, 2, 3, 4)))
         handler.handleMessage(session, TextMessage("""{"type":"listen","state":"stop"}"""))
@@ -96,6 +110,7 @@ class XiaozhiWebSocketHandlerTest {
         assertTrue("stt" in sentTextTypes)
         assertTrue("llm" in sentTextTypes)
         assertTrue("tts" in sentTextTypes)
+        assertTrue("metrics" in sentTextTypes)
         assertTrue(captor.allValues.any { it is BinaryMessage })
 
         handler.afterConnectionClosed(session, CloseStatus.NORMAL)
@@ -103,10 +118,22 @@ class XiaozhiWebSocketHandlerTest {
     }
 
     @Test
-    fun `abort cancels running turn coroutine immediately and sends tts stop aborted`() {
+    fun `abort cancels running turn coroutine immediately`() {
         val startedLatch = CountDownLatch(1)
         val cancelledLatch = CountDownLatch(1)
         val slowService = object : VoiceCallService {
+            override suspend fun startStreamingAsr(
+                sessionContext: SessionContext,
+                onAutoSentenceEnd: ((String) -> Unit)?,
+            ) {}
+
+            override suspend fun finishStreamingVoiceTurn(
+                sessionContext: SessionContext,
+                turn: SessionContext.TurnHandle,
+                fallbackUplinkFrames: List<ByteArray>,
+                sink: VoiceCallSink,
+            ): TurnMetrics = runTextToVoiceTurn(sessionContext, turn, "slow", sink)
+
             override suspend fun runVoiceTurn(
                 sessionContext: SessionContext,
                 turn: SessionContext.TurnHandle,
